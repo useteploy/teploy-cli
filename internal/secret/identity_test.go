@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -102,10 +103,14 @@ func newShellSandbox(t *testing.T) *shellSandbox {
 func (s *shellSandbox) rewrite(script string) string {
 	r := strings.ReplaceAll(script, deploymentsDir, s.deploys)
 	r = strings.ReplaceAll(r, IdentityDir, s.newDir)
-	// The scripts target Linux servers (GNU mv -fT); the sandbox may run
-	// on macOS, where plain -f has the same create/replace semantics for
-	// a file onto a file.
-	return strings.ReplaceAll(r, "mv -fT -- ", "mv -f ")
+	if runtime.GOOS != "linux" {
+		// The scripts target Linux servers (GNU mv -fT, ln -T, flock);
+		// keep them unmodified on Linux and adapt only for macOS sandboxes.
+		r = strings.ReplaceAll(r, "mv -fT -- ", "mv -f ")
+		r = strings.ReplaceAll(r, "ln -T -- ", "ln -- ")
+		r = strings.ReplaceAll(r, "flock -x 9", ":")
+	}
+	return r
 }
 
 func (s *shellSandbox) run(t *testing.T, script string) string {
@@ -124,7 +129,12 @@ func (s *shellSandbox) tryRun(script string) (string, error) {
 
 func (s *shellSandbox) keygen(t *testing.T, path string) {
 	t.Helper()
-	if out, err := exec.Command("age-keygen", "-o", path).CombinedOutput(); err != nil {
+	help, _ := exec.Command("age-keygen", "-help").CombinedOutput()
+	args := []string{"-o", path}
+	if strings.Contains(string(help), "-pq=false") {
+		args = []string{"-pq=false", "-o", path}
+	}
+	if out, err := exec.Command("age-keygen", args...).CombinedOutput(); err != nil {
 		t.Fatalf("age-keygen %s: %v: %s", path, err, out)
 	}
 }
@@ -249,7 +259,15 @@ func TestInstallBundledKeyScript(t *testing.T) {
 	if strings.TrimSpace(string(out)) != filepath.Join(s.newDir, "age-key") {
 		t.Fatalf("installed at %q", out)
 	}
-	// A second install must fail (ln refuses to replace), never swap keys.
+	installed, err := os.ReadFile(filepath.Join(s.newDir, "age-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcBytes, _ := os.ReadFile(src)
+	if recipientOf(t, string(installed)) != recipientOf(t, string(srcBytes)) {
+		t.Fatal("installed key does not match bundled source key")
+	}
+	// A second install must fail (ln -T refuses to replace), never swap keys.
 	other := filepath.Join(s.dir, "other-key")
 	s.keygen(t, other)
 	script2 := fmt.Sprintf(s.rewrite(installBundledKeyScript), quote(other), "classical")
@@ -257,8 +275,7 @@ func TestInstallBundledKeyScript(t *testing.T) {
 		t.Fatalf("a key already exists; install must fail, got %q", out)
 	}
 	cur, _ := os.ReadFile(filepath.Join(s.newDir, "age-key"))
-	want, _ := os.ReadFile(src)
-	if string(cur) != string(want) {
+	if string(cur) != string(installed) {
 		t.Fatal("an existing key was replaced")
 	}
 }
@@ -296,6 +313,73 @@ func TestMigrateIdentityScriptRefusesToOverwriteExisting(t *testing.T) {
 	if out != "same-key" {
 		t.Fatalf("migrate said %q, want same-key", out)
 	}
+	if out := s.run(t, bothKeysScript); out != "same-key" {
+		t.Fatalf("bothKeysScript said %q, want same-key", out)
+	}
+
+	// Forged public-key comment on a different private key must report different-keys.
+	otherPath := filepath.Join(s.dir, "other")
+	s.keygen(t, otherPath)
+	otherBytes, _ := os.ReadFile(otherPath)
+	forged := strings.Replace(string(otherBytes), recipientOf(t, string(otherBytes)), recipientOf(t, string(existingBytes)), 1)
+	if err := os.WriteFile(s.legacy, []byte(forged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := s.run(t, bothKeysScript); out != "different-keys" {
+		t.Fatalf("bothKeysScript trusted forged comment: got %q, want different-keys", out)
+	}
+
+	// Symlink destination pointing to legacy key must be rejected by bothKeysScript,
+	// migrateScript, and writeMarkerScript so the only private key is never discarded.
+	if err := os.WriteFile(s.legacy, existingBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(existingPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(s.legacy, existingPath); err != nil {
+		t.Fatal(err)
+	}
+	if out := s.run(t, bothKeysScript); out != "different-keys" {
+		t.Fatalf("bothKeysScript followed symlink: got %q, want different-keys", out)
+	}
+	if out := s.run(t, fmt.Sprintf(migrateScript, "", "")); out != "different-keys" {
+		t.Fatalf("migrateScript followed symlink: got %q, want different-keys", out)
+	}
+	if _, err := s.tryRun(fmt.Sprintf(writeMarkerScript, "")); err == nil {
+		t.Fatal("writeMarkerScript must fail when destination is a symlink to legacy")
+	}
+
+	// Hardlink destination sharing the legacy inode must also be rejected.
+	if err := os.Remove(existingPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(s.legacy, existingPath); err != nil {
+		t.Fatal(err)
+	}
+	if out := s.run(t, bothKeysScript); out != "different-keys" {
+		t.Fatalf("bothKeysScript accepted hardlink: got %q, want different-keys", out)
+	}
+	if out := s.run(t, fmt.Sprintf(migrateScript, "", "")); out != "different-keys" {
+		t.Fatalf("migrateScript accepted hardlink: got %q, want different-keys", out)
+	}
+	if _, err := s.tryRun(fmt.Sprintf(writeMarkerScript, "")); err == nil {
+		t.Fatal("writeMarkerScript must fail when destination and legacy share an inode")
+	}
+
+	// Directory at destination must report different-keys and never link inside it.
+	if err := os.Remove(existingPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(existingPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out := s.run(t, fmt.Sprintf(migrateScript, "", "")); out != "different-keys" {
+		t.Fatalf("migrateScript with directory destination said %q, want different-keys", out)
+	}
+	if entries, err := os.ReadDir(existingPath); err != nil || len(entries) != 0 {
+		t.Fatalf("migrateScript wrote inside destination directory: entries=%v err=%v", entries, err)
+	}
 }
 
 func TestResumeBundledKeyScript(t *testing.T) {
@@ -303,13 +387,19 @@ func TestResumeBundledKeyScript(t *testing.T) {
 	if err := os.MkdirAll(s.newDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pqOut, err := exec.Command("age-keygen", "-pq").CombinedOutput()
+	pqOut, err := exec.Command("age-keygen", "-pq").Output()
 	if err != nil {
-		t.Skipf("age-keygen -pq unavailable: %v: %s", err, pqOut)
+		t.Skipf("age-keygen -pq unavailable: %v", err)
 	}
 	classicalPath := filepath.Join(s.dir, "classical")
 	s.keygen(t, classicalPath)
 	classicalBytes, _ := os.ReadFile(classicalPath)
+	if !strings.Contains(string(classicalBytes), "AGE-SECRET-KEY-1") {
+		t.Fatalf("expected classical key, got %s", classicalBytes)
+	}
+	if !strings.Contains(string(pqOut), "AGE-SECRET-KEY-PQ-1") {
+		t.Fatalf("expected hybrid key, got %s", pqOut)
+	}
 	bundle := filepath.Join(s.dir, "bundle")
 	if err := os.WriteFile(bundle, append(classicalBytes, pqOut...), 0o600); err != nil {
 		t.Fatal(err)
@@ -342,6 +432,21 @@ func TestResumeBundledKeyScript(t *testing.T) {
 		t.Fatalf("expected age-write-pq marker to be recreated: %v", err)
 	}
 
+	// A symlink at age-write-pq must fail closed without following the symlink target.
+	if err := os.Remove(filepath.Join(s.newDir, "age-write-pq")); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(s.dir, "marker-target")
+	if err := os.Symlink(sentinel, filepath.Join(s.newDir, "age-write-pq")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.Command("/bin/sh", "-c", script).CombinedOutput(); err == nil {
+		t.Fatal("resume must refuse to activate when age-write-pq is a symlink")
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatal("resume followed symlink at age-write-pq")
+	}
+
 	// A host with a different existing key must remain untouched (no pq key, no marker).
 	s2 := newShellSandbox(t)
 	if err := os.MkdirAll(s2.newDir, 0o700); err != nil {
@@ -363,6 +468,28 @@ func TestResumeBundledKeyScript(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(s2.newDir, "age-write-pq")); !os.IsNotExist(err) {
 		t.Fatal("age-write-pq must not be created on a host with a different key")
 	}
+
+	// An unclassifiable legacy entry (symlink or unreadable file) vetoes resume.
+	s3 := newShellSandbox(t)
+	if err := os.MkdirAll(s3.newDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s3.newDir, "age-key"), classicalBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(s3.dir, "missing"), s3.legacy); err != nil {
+		t.Fatal(err)
+	}
+	scriptLegacy := fmt.Sprintf(s3.rewrite(resumeBundledKeyScript), quote(bundle), "hybrid")
+	if out, err := exec.Command("/bin/sh", "-c", scriptLegacy).CombinedOutput(); err != nil {
+		t.Fatalf("resume with dangling legacy symlink: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(s3.newDir, "age-pq-key")); !os.IsNotExist(err) {
+		t.Fatal("unclassifiable legacy entry must veto resume of age-pq-key")
+	}
+	if _, err := os.Stat(filepath.Join(s3.newDir, "age-write-pq")); !os.IsNotExist(err) {
+		t.Fatal("unclassifiable legacy entry must veto resume of age-write-pq")
+	}
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
@@ -373,7 +500,7 @@ func TestMigrateIdentityRendersPrivilegePrefixes(t *testing.T) {
 			mock := ssh.NewMockExecutor("host",
 				ssh.MockCommand{Match: locateIdentityScript, Output: identityLegacy},
 				ssh.MockCommand{Match: "set -e; umask 077; ", Output: "migrated"},
-				ssh.MockCommand{Match: sudo + "chown ", Output: ""},
+				ssh.MockCommand{Match: "set -eu; [ -f '/etc/teploy/age-key' ]", Output: ""},
 			)
 			if _, err := MigrateIdentity(context.Background(), mock, os.Stderr, sudo); err != nil {
 				t.Fatal(err)
@@ -387,6 +514,9 @@ func TestMigrateIdentityRendersPrivilegePrefixes(t *testing.T) {
 				if !strings.Contains(mock.Calls[1], want) {
 					t.Fatalf("migration is missing %q", want)
 				}
+			}
+			if !strings.Contains(mock.Calls[2], sudo+"chown ") {
+				t.Fatalf("marker script is missing %q", sudo+"chown ")
 			}
 		})
 	}

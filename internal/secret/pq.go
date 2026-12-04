@@ -52,14 +52,19 @@ func EnsureHybridIdentity(ctx context.Context, exec ssh.Executor) error {
 		return err
 	}
 	_, err := exec.Run(ctx, `set -eu; umask 077; d=/etc/teploy; p="$d/age-pq-key"
-mkdir -p "$d"; chmod 700 "$d"
-if [ ! -e "$p" ]; then
+mkdir -p "$d"; [ ! -L "$d" ]; chmod 700 "$d"
+exec 9>"$d/.identity.lock"
+flock -x 9
+if [ ! -e "$p" ] && [ ! -L "$p" ]; then
   t=$(mktemp "$d/.age-pq-key.XXXXXXXX")
   trap 'rm -f -- "$t"' EXIT
   trap 'exit 1' HUP INT TERM
   age-keygen -pq=true > "$t" 2>/dev/null
-  ln "$t" "$p" || [ -f "$p" ]
+  ln -T -- "$t" "$p"
+  rm -f -- "$t"
+  trap - EXIT HUP INT TERM
 fi
+[ -f "$p" ] && [ ! -L "$p" ]
 chmod 600 "$p"
 case "$(age-keygen -y "$p")" in age1pq1*) ;; *) exit 1;; esac`)
 	if err != nil {
@@ -112,7 +117,22 @@ func ActivateHybridWrites(ctx context.Context, exec ssh.Executor) error {
 	if err := EnsureHybridIdentity(ctx, exec); err != nil {
 		return err
 	}
-	_, err := exec.Run(ctx, "umask 077; : > "+shell(ActivePQPath))
+	_, err := exec.Run(ctx, `set -eu; umask 077; d=/etc/teploy; p="$d/age-pq-key"; m="$d/age-write-pq"
+[ -d "$d" ] && [ ! -L "$d" ]
+exec 9>"$d/.identity.lock"
+flock -x 9
+[ -f "$p" ] && [ ! -L "$p" ]
+case "$(age-keygen -y "$p")" in age1pq1*) ;; *) exit 1;; esac
+if [ -f "$m" ] && [ ! -L "$m" ]; then
+  exit 0
+fi
+[ ! -e "$m" ] && [ ! -L "$m" ]
+t=$(mktemp "$d/.age-write-pq.XXXXXXXX")
+trap 'rm -f -- "$t"' EXIT
+trap 'exit 1' HUP INT TERM
+ln -T -- "$t" "$m"
+rm -f -- "$t"
+trap - EXIT HUP INT TERM`)
 	return err
 }
 
