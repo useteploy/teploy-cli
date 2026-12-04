@@ -263,6 +263,108 @@ func TestInstallBundledKeyScript(t *testing.T) {
 	}
 }
 
+func TestMigrateIdentityScriptRefusesToOverwriteExisting(t *testing.T) {
+	s := newShellSandbox(t)
+	if err := os.MkdirAll(s.newDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existingPath := filepath.Join(s.newDir, "age-key")
+	s.keygen(t, existingPath)
+	existingBytes, _ := os.ReadFile(existingPath)
+	s.keygen(t, s.legacy)
+
+	out, err := s.tryRun(fmt.Sprintf(migrateScript, "", ""))
+	if err != nil {
+		t.Fatalf("migrate with different existing key: %v: %s", err, out)
+	}
+	if out != "different-keys" {
+		t.Fatalf("migrate said %q, want different-keys", out)
+	}
+	after, _ := os.ReadFile(existingPath)
+	if string(after) != string(existingBytes) {
+		t.Fatal("existing destination key was overwritten")
+	}
+
+	// Same key at both paths reports same-key without replacing the destination.
+	if err := os.WriteFile(s.legacy, existingBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = s.tryRun(fmt.Sprintf(migrateScript, "", ""))
+	if err != nil {
+		t.Fatalf("migrate with same existing key: %v: %s", err, out)
+	}
+	if out != "same-key" {
+		t.Fatalf("migrate said %q, want same-key", out)
+	}
+}
+
+func TestResumeBundledKeyScript(t *testing.T) {
+	s := newShellSandbox(t)
+	if err := os.MkdirAll(s.newDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pqOut, err := exec.Command("age-keygen", "-pq").CombinedOutput()
+	if err != nil {
+		t.Skipf("age-keygen -pq unavailable: %v: %s", err, pqOut)
+	}
+	classicalPath := filepath.Join(s.dir, "classical")
+	s.keygen(t, classicalPath)
+	classicalBytes, _ := os.ReadFile(classicalPath)
+	bundle := filepath.Join(s.dir, "bundle")
+	if err := os.WriteFile(bundle, append(classicalBytes, pqOut...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate interruption after publishing age-key only (before age-pq-key and age-write-pq).
+	if err := os.WriteFile(filepath.Join(s.newDir, "age-key"), classicalBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(s.rewrite(resumeBundledKeyScript), quote(bundle), "hybrid")
+	out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("resume after partial install: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(s.newDir, "age-pq-key")); err != nil {
+		t.Fatalf("expected missing age-pq-key to be published on resume: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.newDir, "age-write-pq")); err != nil {
+		t.Fatalf("expected age-write-pq marker to be created on resume: %v", err)
+	}
+
+	// Simulate interruption immediately before creating age-write-pq (both keys present).
+	if err := os.Remove(filepath.Join(s.newDir, "age-write-pq")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("resume before marker: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(s.newDir, "age-write-pq")); err != nil {
+		t.Fatalf("expected age-write-pq marker to be recreated: %v", err)
+	}
+
+	// A host with a different existing key must remain untouched (no pq key, no marker).
+	s2 := newShellSandbox(t)
+	if err := os.MkdirAll(s2.newDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s2.keygen(t, filepath.Join(s2.newDir, "age-key"))
+	orig, _ := os.ReadFile(filepath.Join(s2.newDir, "age-key"))
+	scriptOther := fmt.Sprintf(s2.rewrite(resumeBundledKeyScript), quote(bundle), "hybrid")
+	if out, err := exec.Command("/bin/sh", "-c", scriptOther).CombinedOutput(); err != nil {
+		t.Fatalf("resume on different host: %v: %s", err, out)
+	}
+	after, _ := os.ReadFile(filepath.Join(s2.newDir, "age-key"))
+	if string(after) != string(orig) {
+		t.Fatal("existing host key was modified")
+	}
+	if _, err := os.Stat(filepath.Join(s2.newDir, "age-pq-key")); !os.IsNotExist(err) {
+		t.Fatal("bundle PQ key must not be installed onto a host with a different key")
+	}
+	if _, err := os.Stat(filepath.Join(s2.newDir, "age-write-pq")); !os.IsNotExist(err) {
+		t.Fatal("age-write-pq must not be created on a host with a different key")
+	}
+}
+
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 
 func TestMigrateIdentityRendersPrivilegePrefixes(t *testing.T) {

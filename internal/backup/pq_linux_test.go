@@ -247,4 +247,41 @@ cp "$OBJECT" "$4"
 			}
 		}
 	})
+
+	t.Run("retried DR cutover after interruption before age-write-pq restores hybrid writes", func(t *testing.T) {
+		store := DirBundleStore{Root: work + "/retry-bundles"}
+		m, err := client.CreateBundle(ctx, BundleOptions{
+			App: app, IncludeSecrets: true, IncludeAgeKey: true, OwnerRecipient: pqPolicy.Recipient,
+		}, store)
+		must(t, err)
+		run(t, "rm -rf /etc/teploy /deployments/.age-key /deployments/"+app)
+		opts := BundleRestoreOptions{App: app, ID: m.ID, Identity: work + "/owner"}
+		rec, err := client.RestoreBundleIsolated(ctx, opts, store)
+		must(t, err)
+		write(t, work+"/docker", "#!/bin/sh\n[ \"$1\" = ps ]\n", 0700)
+		t.Setenv("PATH", work+":"+os.Getenv("PATH"))
+		// First install the bundled keys, then simulate an interruption right
+		// before /etc/teploy/age-write-pq was created (both keys present, marker absent).
+		_, err = secret.InstallBundledKey(ctx, host, rec.StagingPath+"/age-key", true)
+		must(t, err)
+		run(t, "rm -f "+secret.ActivePQPath)
+		if _, err := os.Stat(secret.ActivePQPath); !os.IsNotExist(err) {
+			t.Fatalf("expected age-write-pq absent to simulate pre-marker crash, got %v", err)
+		}
+		// Retry CutoverBundle: must detect matching bundled keys and recreate age-write-pq.
+		_, err = client.CutoverBundle(ctx, opts)
+		must(t, err)
+		if _, err := os.Stat(secret.ActivePQPath); err != nil {
+			t.Fatalf("retried DR cutover did not restore age-write-pq marker: %v", err)
+		}
+		must(t, secrets.Set(ctx, app, "AFTER_RETRY_CUTOVER", value))
+		_, err = gitsource.SetToken(ctx, host, app, "fixture", []byte(value))
+		must(t, err)
+		for _, p := range []string{"/deployments/migration/secrets/AFTER_RETRY_CUTOVER.age", "/etc/teploy/apps/migration/token.age"} {
+			if run(t, "age -d -i "+secret.PQIdentityPath+" "+q(p)) != value {
+				t.Fatalf("new ciphertext after retried cutover did not decrypt with hybrid identity: %s", p)
+			}
+			run(t, "! age -d -i "+secret.IdentityPath+" "+q(p)+" >/dev/null 2>&1")
+		}
+	})
 }

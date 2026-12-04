@@ -17,8 +17,11 @@ check_inventory() {
     actual=$(jq -c '[.assets[].name] | sort' <<< "$release")
     [[ "$actual" == "$expected" ]] || { echo "Unexpected staging release asset inventory" >&2; exit 1; }
 }
+asset_snapshot() {
+    jq -c '[.assets[] | {id, name, size, digest, url, apiUrl, contentType, createdAt, updatedAt, state}] | sort_by(.name)' <<< "$release"
+}
 check_inventory
-snapshot=$(jq -c '.assets | sort_by(.name)' <<< "$release")
+snapshot=$(asset_snapshot)
 patterns=()
 for asset in "${assets[@]}"; do
     patterns+=(--pattern "$asset")
@@ -32,7 +35,7 @@ gh release download "$TAG" --dir "$dir" "${patterns[@]}"
 python3 scripts/gate-release-archives.py "$dir" "$RUNNER_TEMP/teploy-release" > "$RUNNER_TEMP/$1-gate.json"
 cmp "$RUNNER_TEMP/$1-gate.json" "$dir/gate.json"
 check_inventory
-[[ "$snapshot" == "$(jq -c '.assets | sort_by(.name)' <<< "$release")" ]] || {
+[[ "$snapshot" == "$(asset_snapshot)" ]] || {
     echo "Staging release assets changed during verification" >&2
     exit 1
 }
