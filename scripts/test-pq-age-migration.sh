@@ -53,7 +53,7 @@ for version in 1.2.1 1.4.0; do
       test "$(age --version)" = "v$TEPLOY_TEST_LINUX_AGE"
       test "$(age-keygen --version)" = "v$TEPLOY_TEST_LINUX_AGE"
       if [ "$TEPLOY_TEST_LINUX_AGE" = 1.4.0 ]; then sh /fixture/nonroot.sh; fi
-      /fixture/secret.test -test.v -test.run "^TestRemoveWaitsForRekeyPublication$"
+      /fixture/secret.test -test.v -test.run "^Test(RemoveWaitsForRekeyPublication|MigrateIdentityScript.*|InstallBundledKeyScript|ResumeBundledKeyScript)$"
       /fixture/backup.test -test.v -test.run "^TestLinuxAgeMigration$"
       cd /fixture
       /fixture/dash.test -test.v -test.run "^Test(SetupRecovery_OnlyAPublicKey|BackupPolicySubmissionNativeRecipients)$"
