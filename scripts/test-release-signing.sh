@@ -225,4 +225,79 @@ PYTHON
     grep -E 'invalid archive member|unsupported tar member' "$tmp/rejection.log"
     test ! -e "$bad/manifest.mldsa65.sig"
 done
+
+# Exercise verify-staging-release.sh against a stubbed gh CLI: downloadCount
+# increments between views must pass, while asset digest/ID changes must fail.
+cp "$tmp/gate.json" "$art/gate.json"
+stub_bin="$tmp/stub-bin"
+mkdir -p "$stub_bin"
+cat > "$stub_bin/gh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == release && "$2" == view ]]; then
+    count_file="$STUB_STATE/views"
+    views=0
+    [[ -f "$count_file" ]] && views=$(cat "$count_file")
+    views=$((views + 1))
+    printf '%s\n' "$views" > "$count_file"
+    python3 - "$STUB_ART" "$STUB_DRAFT" "$STUB_REV" "$views" "${STUB_MUTATE:-none}" <<'PY'
+import hashlib, json, pathlib, sys
+art = pathlib.Path(sys.argv[1])
+draft = sys.argv[2] == "true"
+rev = sys.argv[3]
+views = int(sys.argv[4])
+mutate = sys.argv[5]
+assets = []
+for idx, path in enumerate(sorted(art.iterdir()), 1):
+    digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    asset_id = f"RA_{idx}"
+    if mutate == "digest" and views > 1 and path.name == "checksums.txt":
+        digest = "sha256:" + "0" * 64
+    assets.append({
+        "apiUrl": f"https://api.github.com/repos/useteploy/teploy-cli/releases/assets/{idx}",
+        "contentType": "application/octet-stream",
+        "createdAt": "2026-12-04T00:00:00Z",
+        "digest": digest,
+        "downloadCount": views,
+        "id": asset_id,
+        "label": "",
+        "name": path.name,
+        "size": path.stat().st_size,
+        "state": "uploaded",
+        "updatedAt": "2026-12-04T00:00:00Z",
+        "url": f"https://github.com/useteploy/teploy-cli/releases/download/tag/{path.name}",
+    })
+print(json.dumps({"assets": assets, "isDraft": draft, "isPrerelease": True, "targetCommitish": rev}))
+PY
+elif [[ "$1" == release && "$2" == download ]]; then
+    shift 3
+    dir=""
+    while [[ $# -gt 0 ]]; do
+        if [[ "$1" == --dir ]]; then dir="$2"; shift 2; else shift; fi
+    done
+    cp "$STUB_ART"/* "$dir/"
+elif [[ "$1" == api ]]; then
+    printf '%s\n' "$STUB_REV"
+else
+    exit 2
+fi
+SH
+chmod +x "$stub_bin/gh"
+vtemp="$tmp/verify-runner"
+mkdir -p "$vtemp" "$tmp/stub-state-draft" "$tmp/stub-state-pub" "$tmp/stub-state-mut"
+cp "$verify" "$vtemp/teploy-verify"
+cp "$release" "$vtemp/teploy-release"
+cp "$tmp/root.json" "$vtemp/root.json"
+PATH="$stub_bin:$PATH" RUNNER_TEMP="$vtemp" TAG="$tag" GITHUB_REPOSITORY="useteploy/teploy-cli" \
+    STUB_ART="$art" STUB_DRAFT="true" STUB_REV="$revision" STUB_STATE="$tmp/stub-state-draft" \
+    bash scripts/verify-staging-release.sh draft
+PATH="$stub_bin:$PATH" RUNNER_TEMP="$vtemp" TAG="$tag" GITHUB_REPOSITORY="useteploy/teploy-cli" \
+    STUB_ART="$art" STUB_DRAFT="false" STUB_REV="$revision" STUB_STATE="$tmp/stub-state-pub" \
+    bash scripts/verify-staging-release.sh published
+rm -rf "$vtemp/draft"
+blocked 'mutated asset digest during verification' env \
+    PATH="$stub_bin:$PATH" RUNNER_TEMP="$vtemp" TAG="$tag" GITHUB_REPOSITORY="useteploy/teploy-cli" \
+    STUB_ART="$art" STUB_DRAFT="true" STUB_REV="$revision" STUB_STATE="$tmp/stub-state-mut" STUB_MUTATE="digest" \
+    bash scripts/verify-staging-release.sh draft
+grep -F 'Staging release assets changed during verification' "$tmp/rejection.log"
 echo 'PASS OpenSSL ↔ CIRCL interoperability and staging distribution'

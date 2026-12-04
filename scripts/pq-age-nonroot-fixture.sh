@@ -70,8 +70,38 @@ printf legacy-value | secret set RACE --stdin
 setup
 test "$(stat -c %a:%U /etc/teploy)" = 700:deploy
 test "$(age-keygen -y /etc/teploy/age-key)" = "$legacy"
-! grep -q '^AGE-SECRET-KEY-' /deployments/.age-key
+grep -Fq "# public key: $legacy" /deployments/.age-key
+if grep -q '^AGE-SECRET-KEY-' /deployments/.age-key; then
+  echo "legacy private key remained in /deployments/.age-key after migration" >&2
+  exit 1
+fi
 test "$(age -d -i /etc/teploy/age-key /deployments/fixture/secrets/RACE.age)" = legacy-value
+
+echo '=== Sudo migration refuses to overwrite an existing hidden identity in /etc/teploy ==='
+rm -rf /etc/teploy /deployments/fixture /deployments/.age-key
+mkdir -p /etc/teploy
+chmod 700 /etc/teploy
+age-keygen -pq=false -o /etc/teploy/age-key 2>/dev/null
+chmod 600 /etc/teploy/age-key
+hidden_existing=$(age-keygen -y /etc/teploy/age-key)
+runuser -u deploy -- age-keygen -pq=false -o /deployments/.age-key 2>/dev/null
+other_legacy=$(age-keygen -y /deployments/.age-key)
+setup
+test "$(age-keygen -y /etc/teploy/age-key)" = "$hidden_existing"
+grep -q '^AGE-SECRET-KEY-' /deployments/.age-key
+test "$(age-keygen -y /deployments/.age-key)" = "$other_legacy"
+# Restore clean migrated state for the rekey/remove lock test below.
+rm -rf /etc/teploy /deployments/.age-key
+runuser -u deploy -- age-keygen -pq=false -o /deployments/.age-key 2>/dev/null
+legacy=$(age-keygen -y /deployments/.age-key)
+printf legacy-value | secret set RACE --stdin
+setup
+test "$(age-keygen -y /etc/teploy/age-key)" = "$legacy"
+grep -Fq "# public key: $legacy" /deployments/.age-key
+if grep -q '^AGE-SECRET-KEY-' /deployments/.age-key; then
+  echo "legacy private key remained in /deployments/.age-key after restore migration" >&2
+  exit 1
+fi
 
 echo '=== Public rekey and remove serialize on the same ciphertext ==='
 cat > /home/deploy/bin/age <<'STUB'

@@ -160,24 +160,28 @@ func anyIdentity(ctx context.Context, exec ssh.Executor) (bool, error) {
 }
 
 // InstallBundledKey installs a bundled age key (DR restore) as the
-// target's own identity ONLY when no identity exists at either location,
-// preferring /etc/teploy. Returns the path written, "" when nothing was
-// installed. The install uses ln (create-only) against the final path so
-// a concurrent publisher can never overwrite an existing key. Hybrid write
-// mode is restored only when installing onto a target without identities.
+// target's own identity when no identity exists at either location,
+// preferring /etc/teploy. If an earlier cutover attempt was interrupted
+// after publishing one or both matching keys into /etc/teploy, it resumes
+// publication of any remaining bundled key and the hybrid write marker
+// without modifying hosts that already carry a different identity.
+// Returns the path(s) written, "" when nothing was installed. The install
+// uses ln (create-only) against the final path so a concurrent publisher
+// can never overwrite an existing key.
 func InstallBundledKey(ctx context.Context, exec ssh.Executor, src string, hybridWrites bool) (string, error) {
 	exists, err := anyIdentity(ctx, exec)
 	if err != nil {
 		return "", err
 	}
-	if exists {
-		return "", nil
-	}
 	mode := "classical"
 	if hybridWrites {
 		mode = "hybrid"
 	}
-	cmd := fmt.Sprintf(installBundledKeyScript, shell(src), mode)
+	script := installBundledKeyScript
+	if exists {
+		script = resumeBundledKeyScript
+	}
+	cmd := fmt.Sprintf(script, shell(src), mode)
 	out, err := exec.Run(ctx, cmd)
 	if err != nil {
 		return "", fmt.Errorf("installing the bundled age key: %w", err)
@@ -217,6 +221,52 @@ for n in age-key age-pq-key; do
   printf '%%s\n' "$d/$n"
 done
 if [ "$mode" = hybrid ]; then
+  : > "$d/age-write-pq"
+fi`
+
+// resumeBundledKeyScript finishes an interrupted DR key install when
+// /etc/teploy already holds one or both keys from the SAME bundle, while
+// leaving hosts with a different identity or legacy private key untouched.
+const resumeBundledKeyScript = `set -eu; umask 077; d=/etc/teploy
+if [ -r /deployments/.age-key ] && grep -q '^AGE-SECRET-KEY-' /deployments/.age-key 2>/dev/null; then
+  exit 0
+fi
+[ -d "$d" ] || exit 0
+t=$(mktemp -d "$d/.age-restore.XXXXXXXX")
+trap 'rm -rf -- "$t"' EXIT
+trap 'exit 1' HUP INT TERM
+src=%s
+mode=%s
+age-keygen -y "$src" > "$t/recipients"
+for n in age-key age-pq-key; do
+  case "$n" in age-key) pattern=AGE-SECRET-KEY-1;; *) pattern=AGE-SECRET-KEY-PQ-1;; esac
+  grep "^$pattern" "$src" > "$t/raw" || :
+  [ -s "$t/raw" ] || continue
+  [ "$(wc -l < "$t/raw")" -eq 1 ] || { echo "bundle carries duplicate identity types" >&2; exit 1; }
+  r=$(age-keygen -y "$t/raw")
+  printf '# public key: %%s\n' "$r" > "$t/$n"
+  cat "$t/raw" >> "$t/$n"
+done
+if [ "$mode" = hybrid ]; then
+  [ -s "$t/age-pq-key" ] || { echo "bundle selects hybrid writes but carries no hybrid key" >&2; exit 1; }
+fi
+matched=0
+for n in age-key age-pq-key; do
+  [ -e "$d/$n" ] || continue
+  [ -s "$t/$n" ] || exit 0
+  have=$(grep '^AGE-SECRET-KEY-' "$d/$n" 2>/dev/null || :)
+  want=$(grep '^AGE-SECRET-KEY-' "$t/$n" 2>/dev/null || :)
+  [ -n "$have" ] && [ "$have" = "$want" ] || exit 0
+  matched=1
+done
+[ "$matched" -eq 1 ] || exit 0
+for n in age-key age-pq-key; do
+  [ -s "$t/$n" ] || continue
+  [ ! -e "$d/$n" ] || continue
+  ln "$t/$n" "$d/$n"
+  printf '%%s\n' "$d/$n"
+done
+if [ "$mode" = hybrid ] && [ ! -e "$d/age-write-pq" ]; then
   : > "$d/age-write-pq"
 fi`
 
@@ -281,6 +331,14 @@ func MigrateIdentity(ctx context.Context, exec ssh.Executor, w io.Writer, sudo s
 			return "", err
 		}
 		return "moved the age identity from " + LegacyIdentityPath + " to " + IdentityPath + " (decrypt verified; a public-key marker remains at the old path)", nil
+	case "same-key":
+		if err := writeMarker(ctx, exec, sudo); err != nil {
+			return "", err
+		}
+		return "duplicate legacy age key replaced with a public-key marker", nil
+	case "different-keys":
+		fmt.Fprintf(w, "  Warning: %s and %s hold DIFFERENT keys — nothing was changed; resolve which one is real (the store's secrets decrypt with it) and re-run setup\n", IdentityPath, LegacyIdentityPath)
+		return "left alone: two different age keys exist", nil
 	case "not-writable":
 		fmt.Fprintf(w, "  Warning: %s is not writable by this user — the age identity stays at %s, which the Caddy container mounts read-only; re-run setup with privileges that can create %s\n", IdentityDir, LegacyIdentityPath, IdentityDir)
 		return "kept the legacy age identity (cannot write " + IdentityDir + ")", nil
@@ -304,7 +362,10 @@ var bothKeysScript = `if [ ! -r ` + shell(LegacyIdentityPath) + ` ]; then printf
 // legacy key keeps serving reads.
 var identityDirScript = `set -e; umask 077; %smkdir -p ` + shell(IdentityDir) + ` 2>/dev/null || true; if [ -d ` + shell(IdentityDir) + ` ] && [ ! -O ` + shell(IdentityDir) + ` ]; then %schown $(id -u):$(id -g) ` + shell(IdentityDir) + ` 2>/dev/null || true; fi;`
 
-var migrateScript = identityDirScript + ` if [ ! -d ` + shell(IdentityDir) + ` ] || [ ! -w ` + shell(IdentityDir) + ` ]; then printf 'not-writable\n'; exit 0; fi; chmod 700 ` + shell(IdentityDir) + `; t=$(mktemp ` + shell(IdentityDir+"/.age-key.XXXXXXXX") + `); trap 'rm -f -- "$t"' EXIT HUP INT TERM; cp -- ` + shell(LegacyIdentityPath) + ` "$t" && chmod 600 "$t"; age-keygen -y "$t" >/dev/null 2>&1 || { printf 'not-an-identity\n'; exit 0; }; a=$(grep 'public key:' ` + shell(LegacyIdentityPath) + ` | awk '{print $NF}' | head -n1); b=$(age-keygen -y "$t" 2>/dev/null | head -n1); [ -n "$a" ] && [ "$a" = "$b" ] || { printf 'key-mismatch\n'; exit 0; }; c=$(find ` + shell(deploymentsDir) + ` -maxdepth 3 -type f -name '*.age' 2>/dev/null | head -n1); [ -z "$c" ] || age -d -i "$t" -- "$c" >/dev/null 2>&1 || { printf 'decrypt-failed\n'; exit 0; }; mv -fT -- "$t" ` + shell(IdentityPath) + `; trap - EXIT HUP INT TERM; printf 'migrated\n'`
+var migrateScript = identityDirScript +
+	` if [ ! -d ` + shell(IdentityDir) + ` ] || [ ! -w ` + shell(IdentityDir) + ` ]; then printf 'not-writable\n'; exit 0; fi; chmod 700 ` + shell(IdentityDir) + `;` +
+	` if [ -e ` + shell(IdentityPath) + ` ] || [ -L ` + shell(IdentityPath) + ` ]; then a=$(age-keygen -y ` + shell(LegacyIdentityPath) + ` 2>/dev/null | head -n1 || :); e=$(age-keygen -y ` + shell(IdentityPath) + ` 2>/dev/null | head -n1 || :); if [ -n "$a" ] && [ "$a" = "$e" ]; then printf 'same-key\n'; else printf 'different-keys\n'; fi; exit 0; fi;` +
+	` t=$(mktemp ` + shell(IdentityDir+"/.age-key.XXXXXXXX") + `); trap 'rm -f -- "$t"' EXIT HUP INT TERM; cp -- ` + shell(LegacyIdentityPath) + ` "$t" && chmod 600 "$t"; age-keygen -y "$t" >/dev/null 2>&1 || { printf 'not-an-identity\n'; exit 0; }; a=$(grep 'public key:' ` + shell(LegacyIdentityPath) + ` | awk '{print $NF}' | head -n1); b=$(age-keygen -y "$t" 2>/dev/null | head -n1); [ -n "$a" ] && [ "$a" = "$b" ] || { printf 'key-mismatch\n'; exit 0; }; c=$(find ` + shell(deploymentsDir) + ` -maxdepth 3 -type f -name '*.age' 2>/dev/null | head -n1); [ -z "$c" ] || age -d -i "$t" -- "$c" >/dev/null 2>&1 || { printf 'decrypt-failed\n'; exit 0; }; ln -- "$t" ` + shell(IdentityPath) + ` 2>/dev/null || { printf 'different-keys\n'; exit 0; }; rm -f -- "$t"; trap - EXIT HUP INT TERM; printf 'migrated\n'`
 
 // writeMarkerScript replaces the legacy key file with the public-key
 // marker. %s is the (possibly empty) sudo prefix. The public key is read
