@@ -116,6 +116,14 @@ func ActivateHybridWrites(ctx context.Context, exec ssh.Executor) error {
 	return err
 }
 
+// secretFileLock is shared by rekey and removal. Keep the lock file in
+// place so concurrent callers always lock the same inode.
+const secretFileLock = `set -eu; umask 077
+p=$1
+exec 9>"$p.lock"
+flock -x 9
+`
+
 // Rekey rewrites each app secret atomically after checking an exact decryption.
 func (m *Manager) Rekey(ctx context.Context, app string) error {
 	keys, err := m.List(ctx, app)
@@ -123,11 +131,7 @@ func (m *Manager) Rekey(ctx context.Context, app string) error {
 		return err
 	}
 	for _, key := range keys {
-		const script = `set -eu; umask 077
-p=$1
-exec 9>"$p.lock"
-flock -x 9
-[ -e "$p" ] || exit 0
+		const script = secretFileLock + `[ -e "$p" ] || exit 0
 d=$(mktemp -d "${p%/*}/.teploy-rekey.XXXXXXXX")
 trap 'rm -rf -- "$d"' EXIT
 trap 'exit 1' HUP INT TERM

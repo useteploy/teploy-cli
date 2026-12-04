@@ -1089,14 +1089,6 @@ func (c *Client) installBundleState(ctx context.Context, manifest *BundleManifes
 		return err
 	}
 	if manifest.Secrets.Mode == "encrypted" {
-		if manifest.Secrets.AgeKeyIncluded {
-			// Install the bundled age key as the target's own ONLY when the
-			// target has none — never silently replace an existing key.
-			// InstallBundledKey uses the private system directory.
-			if _, err := secret.InstallBundledKey(ctx, c.exec, staging+"/age-key"); err != nil {
-				return err
-			}
-		}
 		for _, inc := range manifest.Secrets.Included {
 			switch {
 			case strings.HasPrefix(inc, "secrets/"):
@@ -1210,7 +1202,7 @@ func (c *Client) ensureBundleAgeKey(ctx context.Context, manifest *BundleManifes
 	if manifest.Secrets.Mode != "encrypted" || !manifest.Secrets.AgeKeyIncluded {
 		return nil
 	}
-	if _, err := secret.InstallBundledKey(ctx, c.exec, staging+"/age-key"); err != nil {
+	if _, err := secret.InstallBundledKey(ctx, c.exec, staging+"/age-key", manifest.Secrets.AgeWriteMode == "hybrid"); err != nil {
 		return fmt.Errorf("publishing bundled age key without overwriting an existing key: %w", err)
 	}
 	return nil
