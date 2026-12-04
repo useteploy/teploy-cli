@@ -26,12 +26,18 @@ import (
 // missing key from hanging on a passphrase prompt.
 func ExternalSSHArgs(host, keyPath string, acceptNew bool) []string {
 	policy := "yes"
-	if acceptNew {
+	if acceptNew && !strictHostKeys() {
 		policy = "accept-new"
 	}
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "StrictHostKeyChecking=" + policy,
+	}
+	if strictHostKeys() {
+		// Match the Go client's trust store and suppress OpenSSH's other
+		// trust sources and automatic host-key updates.
+		args = append(args, "-F", "/dev/null", "-o", "UserKnownHostsFile=~/.ssh/known_hosts",
+			"-o", "GlobalKnownHostsFile=none", "-o", "UpdateHostKeys=no")
 	}
 	if _, port, err := SplitHostPort(host); err == nil && port != "" && port != "22" {
 		args = append(args, "-p", port)

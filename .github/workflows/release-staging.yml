@@ -1,0 +1,113 @@
+name: Staging signed release
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        options: [prepare, promote]
+        required: true
+      tag:
+        description: Release tag in the form staging-v1.2.3-rc.1
+        required: true
+      signature:
+        description: Base64 raw offline ML-DSA-65 signature for promote
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: signed-staging-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/staging/pq-hardening'
+    runs-on: ubuntu-latest
+    environment: cli-staging-release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+      - name: Validate staging tag and provision tools
+        env:
+          STAGING_ROOT: ${{ vars.CLI_STAGING_ROOT_JSON }}
+        run: |
+          [[ "$TAG" =~ ^staging-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$ ]]
+          printf '%s' "$STAGING_ROOT" > "$RUNNER_TEMP/root.json"
+          go build -o "$RUNNER_TEMP/teploy-release" ./cmd/teploy-release
+          go build -o "$RUNNER_TEMP/teploy-verify" ./cmd/teploy-verify
+      - name: Gate source and prepare disposable local version tag
+        if: inputs.phase == 'prepare'
+        run: |
+          go test ./...
+          go vet ./...
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists" >&2
+            exit 1
+          fi
+          if git rev-parse --verify --quiet "refs/tags/$TAG"; then
+            echo "Staging tag already exists" >&2
+            exit 1
+          fi
+          git tag -f "${TAG#staging-}" "$GITHUB_SHA"
+      - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a
+        if: inputs.phase == 'prepare'
+        with:
+          version: '~> v2'
+          args: release --clean --skip=publish,announce
+      - name: Gate exact archives and publish publisher-signed draft
+        if: inputs.phase == 'prepare'
+        env:
+          ED_KEY: ${{ secrets.CLI_STAGING_ED25519_PKCS8_BASE64 }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$ED_KEY" | base64 --decode > "$key"
+          unset ED_KEY
+          python3 scripts/gate-release-archives.py dist > dist/gate.json
+          "$RUNNER_TEMP/teploy-release" assemble "$RUNNER_TEMP/root.json" "$TAG" "$GITHUB_SHA" "$GITHUB_RUN_NUMBER" dist "$key"
+          gh release create "$TAG" dist/teploy_*.tar.gz dist/teploy_*.zip dist/checksums.txt \
+            dist/manifest.json dist/manifest.ed25519.sig dist/gate.json \
+            --draft --prerelease --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "Staging candidate for $GITHUB_SHA. Requires offline co-signature."
+      - name: Upload offline signature and verify draft downloads
+        if: inputs.phase == 'promote'
+        env:
+          SIGNATURE: ${{ inputs.signature }}
+        run: |
+          [[ "$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft and .isPrerelease')" == true ]]
+          if git rev-parse --verify --quiet "refs/tags/$TAG"; then
+            echo "Staging tag already exists" >&2
+            exit 1
+          fi
+          target=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
+          mkdir -p staged distribution/homebrew-tap distribution/scoop-bucket
+          printf '%s' "$SIGNATURE" | base64 --decode > manifest.mldsa65.sig
+          [[ "$(wc -c < manifest.mldsa65.sig)" -eq 3309 ]]
+          gh release upload "$TAG" manifest.mldsa65.sig --clobber
+          gh release download "$TAG" --dir staged --pattern 'teploy_*' --pattern 'manifest.*' --pattern checksums.txt
+          python3 scripts/render-distribution.py --verifier "$RUNNER_TEMP/teploy-verify" \
+            --root "$RUNNER_TEMP/root.json" --tag "$TAG" --artifacts staged \
+            --tap distribution/homebrew-tap --bucket distribution/scoop-bucket
+          revision=$(jq -er .source_revision staged/manifest.json)
+          [[ "$revision" == "$target" ]]
+          ruby -c distribution/homebrew-tap/teploy.rb
+          python3 -m json.tool distribution/scoop-bucket/teploy.json >/dev/null
+      - name: Publish verified staging assets and update staging distribution
+        if: inputs.phase == 'promote'
+        run: |
+          tar -czf staging-distribution.tar.gz -C distribution homebrew-tap scoop-bucket
+          gh release upload "$TAG" staging-distribution.tar.gz --clobber
+          gh release edit "$TAG" --draft=false --latest=false

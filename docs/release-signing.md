@@ -1,0 +1,89 @@
+# Staging CLI release signing
+
+Staging publishes immutable version names such as `staging-v1.2.3-rc.1`. The
+manifest carries the version without the `staging-v` prefix. The separate
+`release-staging.yml` workflow runs manually on `staging/pq-hardening`.
+Production `v*` releases still use their existing workflow and distribution
+process. GitHub requires the staging workflow definition on the default branch
+before accepting a manual dispatch. The workflow job itself only runs on the
+staging ref.
+
+## Provision trust
+
+Build `./cmd/teploy-release` and `./cmd/teploy-verify` from a reviewed revision.
+Generate the Ed25519 publisher key on the provisioning host and the ML-DSA-65
+key on the offline signing host. Exchange only the public DER files.
+
+```sh
+teploy-release keygen-ed publisher.pkcs8 ed25519.der
+teploy-release keygen-pq offline.seed mldsa65.der
+teploy-release root 1 ed25519.der mldsa65.der root.json
+```
+
+Provision the verifier and the exact root bytes out of band. Authenticate both
+using the provisioning record. Set `CLI_STAGING_ROOT_JSON` and
+`CLI_STAGING_ED25519_PKCS8_BASE64` in the protected `cli-staging-release`
+GitHub environment as a variable and secret, respectively. Limit the
+environment to the staging branch and require approval. Keep the ML-DSA-65
+seed offline. Root rotation requires independently provisioning the new root
+with an increased epoch before verifying a release signed by its keys.
+
+The canonical JSON uses the Go struct field order, compact UTF-8 and no
+trailing newline. It binds version, 40-character Git revision, positive
+sequence, UTC whole-second timestamps, active signer IDs and seven targets.
+Signer IDs are lowercase SHA-256 of DER SPKI. The raw detached signatures
+cover those exact bytes using ordinary Ed25519 and pure ML-DSA-65 with the
+ASCII context `teploy-cli-manifest-v1`. The co-signer uses hedged signing.
+Manifests expire after seven days and permit five minutes of clock skew for
+the issue time. This verifier checks an expected release tag and has no
+persistent sequence or root rollback state.
+
+## Prepare and co-sign
+
+1. Dispatch `prepare` with the staging tag. CI tests the source, builds once
+   with GoReleaser, checks the six archive executables' format and architecture,
+   hashes the exact archives and stages an Ed25519-signed draft and gate
+   receipt.
+2. Transfer the draft assets and receipt to the offline custodian. Independently
+   authenticate the approved Git revision, provenance and CI gate run, and
+   review the exact manifest and gate bytes against that record. The offline
+   approval file must itself arrive through an authenticated process. Use
+   compact JSON in this order, without a trailing newline.
+
+   ```json
+   {"source_revision":"APPROVED_GIT_SHA","manifest_sha256":"MANIFEST_SHA256","gate_sha256":"GATE_SHA256"}
+   ```
+
+3. Run the co-signer offline using the independently provisioned root and
+   approved Git revision. It checks the publisher signature, approval,
+   passing exact-archive receipts and every artifact digest before signing.
+
+   ```sh
+   teploy-release cosign root.json "$TAG" "$APPROVED_REVISION" artifacts approval.json gate.json offline.seed
+   openssl base64 -A -in artifacts/manifest.mldsa65.sig
+   ```
+
+4. Dispatch `promote` with the same tag and the base64 signature. CI fetches the
+   draft assets and verifies both signatures, the checksum file and all six
+   downloaded archives. The staging Homebrew and Scoop files ship together as
+   `staging-distribution.tar.gz` in the verified prerelease. The production tap
+   and bucket are outside this workflow.
+
+## Verify before extraction
+
+Use the trusted verifier and root with the downloaded manifest, signatures
+and archive. Keep downloads in a private directory through verification and
+extraction.
+
+```sh
+teploy-verify --root /trusted/root.json --product teploy-cli --channel staging \
+  --tag staging-v1.2.3-rc.1 --manifest manifest.json \
+  --ed25519-sig manifest.ed25519.sig --mldsa65-sig manifest.mldsa65.sig \
+  --archive teploy_linux_amd64.tar.gz --checksums checksums.txt
+```
+
+For rendering, use `--emit-checksums ARTIFACT_DIR` in place of `--archive`
+and supply `--checksums`. The renderer invokes the verifier itself so the
+digest stream is authenticated before either destination is written.
+`scripts/test-release-signing.sh` runs local acceptance with ephemeral fixture
+keys, six cross-compiled fixture executables, Ruby, Python and OpenSSL 3.5+.
