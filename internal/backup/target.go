@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/useteploy/teploy/internal/secret"
 	"github.com/useteploy/teploy/internal/ssh"
 )
 
@@ -23,11 +24,8 @@ import (
 // identity and stored INSIDE the JSON as the "credentials" field. The
 // plaintext never touches the client's disk, argv, or the crontab; at use
 // time S3Config.AWS decrypts and exports them inside the command's shell.
-// The identity is resolved by try-order (/etc/teploy/age-key, then
-// /deployments/.age-key) so it follows the same move the secret store's
-// identity is making; a fresh identity is only created when NEITHER path
-// holds one, and then at /deployments/.age-key — the pre-migration
-// canonical location — so a server never grows two identities.
+// Stored target credentials use the classical identity. Reads also accept the
+// hybrid identity and the historical classical key on unmigrated hosts.
 
 const (
 	// TargetFileEtc is the preferred backup-target location.
@@ -35,8 +33,8 @@ const (
 	// TargetFileHome is the non-root fallback location.
 	TargetFileHome = ".config/teploy/backup-target.json"
 
-	ageIdentityEtc  = "/etc/teploy/age-key"
-	ageIdentityFarm = "/deployments/.age-key"
+	ageIdentityEtc  = secret.IdentityPath
+	ageIdentityFarm = secret.LegacyIdentityPath
 )
 
 // Target is the non-secret half of the stored backup target plus a flag
@@ -272,24 +270,21 @@ func EncryptCredentials(ctx context.Context, exec ssh.Executor, accessKey, secre
 	return strings.TrimSpace(string(res.Stdout)), nil
 }
 
-// ensureAgeIdentity resolves the server's age identity with the W2 move
-// in mind (/etc/teploy/age-key first, /deployments/.age-key as the
-// pre-migration location) and creates one at the legacy path only when
-// neither exists — so a server never ends up with two identities.
+// ensureAgeIdentity resolves or creates the classical backup identity.
 func ensureAgeIdentity(ctx context.Context, exec ssh.Executor) (string, error) {
 	for _, p := range []string{ageIdentityEtc, ageIdentityFarm} {
-		out, err := exec.Run(ctx, fmt.Sprintf("if [ -r %s ]; then echo yes; else echo no; fi", ssh.ShellQuote(p)))
+		out, err := exec.Run(ctx, fmt.Sprintf("if [ -r %s ] && grep -q '^AGE-SECRET-KEY-1' %s; then echo yes; elif [ -e %s ]; then echo blocked; else echo no; fi", ssh.ShellQuote(p), ssh.ShellQuote(p), ssh.ShellQuote(p)))
 		if err != nil {
 			return "", fmt.Errorf("checking %s: %w", p, err)
 		}
 		if strings.TrimSpace(out) == "yes" {
 			return p, nil
 		}
+		if p == ageIdentityEtc && strings.TrimSpace(out) == "blocked" {
+			return "", fmt.Errorf("classical age identity at %s is unreadable or invalid", p)
+		}
 	}
-	if _, err := exec.Run(ctx, fmt.Sprintf("umask 077; age-keygen -o %s 2>/dev/null && chmod 600 %s", ssh.ShellQuote(ageIdentityFarm), ssh.ShellQuote(ageIdentityFarm))); err != nil {
-		return "", fmt.Errorf("generating an age identity at %s: %w", ageIdentityFarm, err)
-	}
-	return ageIdentityFarm, nil
+	return secret.CreateClassicalIdentity(ctx, exec)
 }
 
 // StoredCredsPrefix is the shell prelude S3Config.AWS uses when the config
@@ -298,9 +293,9 @@ func ensureAgeIdentity(ctx context.Context, exec ssh.Executor) (string, error) {
 // yields nothing (so a broken target never silently falls back to the
 // ambient AWS chain). The identity try-order matches ensureAgeIdentity.
 func StoredCredsPrefix(jsonPath string) string {
-	id := `$(if [ -r /etc/teploy/age-key ]; then printf '%s' /etc/teploy/age-key; else printf '%s' /deployments/.age-key; fi)`
+	id := ageIdentityArgs
 	return fmt.Sprintf(
-		`( c=$(python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1])).get("credentials") or "")' %s | age -d -i "%s") && [ -n "$c" ] && eval "$c" && exec `,
+		`( c=$(python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1])).get("credentials") or "")' %s | age -d %s) && [ -n "$c" ] && eval "$c" && exec `,
 		ssh.ShellQuote(jsonPath), id,
 	)
 }

@@ -77,7 +77,7 @@ func TestS3ConfigAWSStoredTarget(t *testing.T) {
 	cmd := cfg.AWS("s3 ls s3://b/")
 	for _, want := range []string{
 		"python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1])).get(\"credentials\") or \"\")' '/etc/teploy/backup-target.json'",
-		"age -d -i",
+		"age -d $(for p in /etc/teploy/age-key",
 		`[ -n "$c" ]`,
 		`eval "$c"`,
 		"exec aws s3 ls s3://b/ --region 'us-east-1' --endpoint-url 'http://127.0.0.1:9100'",

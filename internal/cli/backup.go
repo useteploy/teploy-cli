@@ -1342,7 +1342,7 @@ func storeTargetFromLegacyFlags(ctx context.Context, executor ssh.Executor, tf *
 			secret = os.Getenv("AWS_SECRET_ACCESS_KEY")
 		}
 		if access != "" && secret != "" {
-			if err := (secretstore.NewManager(executor)).EnsureAge(ctx); err != nil {
+			if err := secretstore.RequireAge(ctx, executor); err != nil {
 				return backup.Target{}, err
 			}
 			armor, err := backup.EncryptCredentials(ctx, executor, access, secret)

@@ -1,0 +1,208 @@
+package backup
+
+import (
+	"context"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"filippo.io/age"
+	"github.com/useteploy/teploy/internal/gitsource"
+	"github.com/useteploy/teploy/internal/secret"
+	"github.com/useteploy/teploy/internal/ssh"
+	"github.com/useteploy/teploy/internal/state"
+)
+
+func TestLinuxAgeMigration(t *testing.T) {
+	version := os.Getenv("TEPLOY_TEST_LINUX_AGE")
+	if version == "" {
+		t.Skip("run scripts/test-pq-age-migration.sh in disposable Linux containers")
+	}
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		t.Fatal("test requires an isolated Docker filesystem")
+	}
+	ctx := context.Background()
+	host := ssh.NewLocalExecutor()
+	client := NewClient(host, io.Discard)
+	secrets := secret.NewManager(host)
+	work := t.TempDir()
+	q := ssh.ShellQuote
+	run := func(t *testing.T, shell string) string {
+		t.Helper()
+		out, err := host.Run(ctx, shell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(t *testing.T, name, data string, mode os.FileMode) {
+		t.Helper()
+		must(t, os.WriteFile(name, []byte(data), mode))
+	}
+	read := func(t *testing.T, name string) string {
+		t.Helper()
+		body, err := os.ReadFile(name)
+		must(t, err)
+		return string(body)
+	}
+	const app = "migration"
+	const value = " synthetic fixture \n"
+	const old = "/deployments/migration/secrets/OLD.age"
+	const mutable = "/deployments/migration/secrets/DB.age"
+	const gitToken = "/etc/teploy/apps/migration/token.age"
+	run(t, "mkdir -p /deployments/migration/secrets /etc/teploy")
+	write(t, "/deployments/migration/state.json", `{"schema_version":2}`, 0600)
+	classical, err := age.GenerateX25519Identity()
+	must(t, err)
+	owner, err := age.GenerateHybridIdentity()
+	must(t, err)
+	t.Run("classical legacy read write and backup", func(t *testing.T) {
+		write(t, "/deployments/.age-key", classical.String()+"\n", 0600)
+		must(t, secrets.Set(ctx, app, "OLD", value))
+		got, err := secrets.Get(ctx, app, "OLD")
+		must(t, err)
+		if got != value {
+			t.Fatal("classical bytes differ")
+		}
+		// Preserve a classical object before switching the owner and server.
+		write(t, work+"/legacy", value, 0600)
+		_, err = client.encryptLocal(ctx, S3Config{OwnerRecipient: classical.Recipient().String()}, work+"/legacy")
+		must(t, err)
+		run(t, "mv /deployments/.age-key /etc/teploy/age-key")
+	})
+	oldCipher := read(t, old)
+	t.Run("mixed or invalid recipient rejected", func(t *testing.T) {
+		for _, r := range []string{classical.Recipient().String() + "\n" + owner.Recipient().String(), "age1pq1invalid"} {
+			if ValidateRecipient(r) == nil {
+				t.Fatal("invalid recipient accepted")
+			}
+		}
+	})
+	classicalPolicy := FleetPolicy{V: "1", Recipient: classical.Recipient().String()}
+	_, _, err = WriteFleetPolicy(ctx, host, classicalPolicy)
+	must(t, err)
+	pqPolicy := FleetPolicy{V: "1", Recipient: owner.Recipient().String()}
+	config := S3Config{OwnerRecipient: pqPolicy.Recipient, Bucket: "fixture"}
+	_, _, err = WriteFleetPolicy(ctx, host, pqPolicy)
+	if version == "1.2.1" {
+		t.Run("old host rejects PQ policy and backup without changing usable data", func(t *testing.T) {
+			if err == nil || client.PrepareEncryption(ctx, config) == nil {
+				t.Fatal("old age accepted PQ")
+			}
+			stored, err := ReadFleetPolicy(ctx, host)
+			must(t, err)
+			if stored.Recipient != classicalPolicy.Recipient || read(t, old) != oldCipher {
+				t.Fatal("existing data changed")
+			}
+			// Run the production store entry point with a tripwire for AWS.
+			write(t, work+"/aws", "#!/bin/sh\ntouch "+q(work+"/uploaded")+"\nexit 1\n", 0700)
+			t.Setenv("PATH", work+":"+os.Getenv("PATH"))
+			write(t, work+"/refused", value, 0600)
+			if _, err := client.put(ctx, config, work+"/refused", "s3://fixture/refused.age"); err == nil {
+				t.Fatal("PQ upload unexpectedly succeeded")
+			}
+			if _, err := os.Stat(work + "/uploaded"); !os.IsNotExist(err) {
+				t.Fatal("store invoked AWS after refusing PQ encryption")
+			}
+		})
+		return
+	}
+	must(t, err)
+
+	t.Run("atomic rekey, retry and hybrid Git round trip", func(t *testing.T) {
+		must(t, secrets.Set(ctx, app, "DB", value))
+		_, err := gitsource.SetToken(ctx, host, app, "fixture", []byte(value))
+		must(t, err)
+		before := read(t, mutable)
+		must(t, secret.ActivateHybridWrites(ctx, host))
+		// Fail after the decrypt and before replacement publication.
+		write(t, work+"/age", "#!/bin/sh\n[ \"$1\" != -r ] || exit 99\nexec /usr/local/bin/age \"$@\"\n", 0700)
+		originalPath := os.Getenv("PATH")
+		t.Setenv("PATH", work+":"+originalPath)
+		lock, err := state.AcquireLockFenced(ctx, host, app)
+		must(t, err)
+		defer state.ReleaseLockFenced(host, lock, app)
+		if secrets.Rekey(ctx, app) == nil || read(t, mutable) != before {
+			t.Fatal("failed replacement changed existing ciphertext")
+		}
+		t.Setenv("PATH", originalPath)
+		must(t, secrets.Rekey(ctx, app))
+		must(t, gitsource.Rekey(ctx, host, app))
+		must(t, secrets.Set(ctx, app, "NEW", value))
+		for _, name := range []string{mutable, gitToken, "/deployments/migration/secrets/NEW.age"} {
+			if run(t, "age -d -i "+secret.PQIdentityPath+" "+q(name)) != value {
+				t.Fatal("hybrid identity could not read mutable data exactly")
+			}
+		}
+		// Keep a legacy ciphertext alongside the new PQ ciphertext for DR.
+		write(t, old, oldCipher, 0600)
+	})
+
+	t.Run("hybrid backup independently recovered by server and local CLI owner", func(t *testing.T) {
+		write(t, work+"/owner", owner.String()+"\n", 0600)
+		write(t, work+"/backup", value, 0600)
+		encrypted, err := client.encryptLocal(ctx, config, work+"/backup")
+		must(t, err)
+		if run(t, "age -d -i "+secret.PQIdentityPath+" "+q(encrypted)) != value {
+			t.Fatal("server-only recovery differs")
+		}
+		// The local fetch process gets only the owner key argument and an
+		// offline substitute for the AWS file copy.
+		write(t, work+"/aws", `#!/bin/sh
+set -eu
+[ "$1 $2" = "s3 cp" ]
+cp "$OBJECT" "$4"
+`, 0700)
+		t.Setenv("PATH", work+":"+os.Getenv("PATH"))
+		t.Setenv("OBJECT", encrypted)
+		cmd := exec.Command("/fixture/teploy", "backup", "fetch", "s3://fixture/backup.age",
+			"--identity", work+"/owner", "--output", work+"/owner-out")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("local backup fetch: %v %s", err, out)
+		}
+		if read(t, work+"/owner-out") != value {
+			t.Fatal("owner-only recovery differs")
+		}
+		t.Setenv("OBJECT", work+"/legacy.age")
+		must(t, client.fetch(ctx, config, "s3://fixture/legacy.age", work+"/legacy-restored"))
+		if read(t, work+"/legacy-restored") != value {
+			t.Fatal("classical object restore differs")
+		}
+	})
+
+	t.Run("fresh host DR restores both generations", func(t *testing.T) {
+		store := DirBundleStore{Root: work + "/bundles"}
+		m, err := client.CreateBundle(ctx, BundleOptions{
+			App: app, IncludeSecrets: true, IncludeAgeKey: true, OwnerRecipient: pqPolicy.Recipient,
+		}, store)
+		must(t, err)
+		run(t, "rm -rf /etc/teploy /deployments/"+app)
+		opts := BundleRestoreOptions{App: app, ID: m.ID, Identity: work + "/owner"}
+		_, err = client.RestoreBundleIsolated(ctx, opts, store)
+		must(t, err)
+		write(t, work+"/docker", "#!/bin/sh\n[ \"$1\" = ps ]\n", 0700)
+		t.Setenv("PATH", work+":"+os.Getenv("PATH"))
+		_, err = client.CutoverBundle(ctx, opts)
+		must(t, err)
+		for _, key := range []string{"OLD", "DB", "NEW"} {
+			got, err := secrets.Get(ctx, app, key)
+			must(t, err)
+			if got != value {
+				t.Fatalf("restored secret %s differs", key)
+			}
+		}
+		for _, p := range []string{secret.IdentityPath, secret.PQIdentityPath} {
+			if strings.TrimSpace(run(t, "stat -c %a "+q(p))) != "600" {
+				t.Fatal("restored identity mode differs")
+			}
+		}
+	})
+}

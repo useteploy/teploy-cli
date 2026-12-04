@@ -52,6 +52,7 @@ type preflightTool struct {
 	State   string `json:"state"`
 	Version string `json:"version,omitempty"`
 	Detail  string `json:"detail,omitempty"`
+	Hybrid  *bool  `json:"hybrid,omitempty"`
 }
 
 type preflightTools struct {
@@ -264,7 +265,7 @@ const (
 func preflightProbeScript(bin, tmpDir string) string {
 	q := ssh.ShellQuote
 	return preflightProbeMarker + `
-PATH="$PATH:` + strings.Join(serverToolPaths, ":") + `"
+PATH="` + secret.CronPath + `:$PATH"
 b=` + q(bin) + `
 if [ -e "$b" ]; then
   if v=$("$b" version 2>/dev/null); then printf 'binary_version\t%s\n' "$v"; else printf 'binary_broken\t1\n'; fi
@@ -279,6 +280,8 @@ else
 fi
 if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
   if v=$(age --version 2>&1); then printf 'age\t%s\n' "$v"; else printf 'age_broken\t%s\n' "$v"; fi
+  if ` + secret.HybridProbeScript + ` >/dev/null 2>&1; then printf 'age_hybrid\tyes\n'; else printf 'age_hybrid\tno\n'; fi
+  if v=$(age-keygen --version 2>/dev/null); then printf 'age_keygen_version\t%s\n' "$v"; fi
 else
   printf 'age_missing\t1\n'
 fi
@@ -316,6 +319,13 @@ func collectBackupPreflight(ctx context.Context, exec ssh.Executor, bin, cliVers
 	}
 	dto.Binary = readBinaryFacts(facts, bin, cliVersion)
 	dto.Tools = preflightTools{AWS: readAWSFacts(facts), Age: readToolFacts(facts, "age"), Python3: readToolFacts(facts, "python3")}
+	if v, ok := facts["age_hybrid"]; ok {
+		hybrid := v == "yes"
+		dto.Tools.Age.Hybrid = &hybrid
+		if facts["age_keygen_version"] != "v1.4.0" && dto.Tools.Age.Version == "v1.4.0" {
+			dto.Tools.Age.Detail = "age-keygen is not v1.4.0"
+		}
+	}
 	dto.Disk = readDiskFacts(facts, dto.Disk.Path)
 	dto.Target = readPreflightTarget(ctx, exec)
 	dto.Policy = readPreflightPolicy(ctx, exec, policy, policyErr)
@@ -509,6 +519,9 @@ func installBackupTools(ctx context.Context, exec ssh.Executor, tools preflightT
 			out, err := exec.Run(ctx, sudo+"sh -c "+ssh.ShellQuote(backup.AWSCLIInstallScript))
 			return commandError(out, err)
 		}},
+	}
+	if tools.Age.Hybrid != nil && (!*tools.Age.Hybrid || tools.Age.Version != "v1.4.0" || tools.Age.Detail != "") {
+		steps[1].state = PreflightOld
 	}
 	var actions []preflightToolAction
 	var errs []error

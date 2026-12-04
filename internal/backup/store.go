@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"filippo.io/age"
+	"github.com/useteploy/teploy/internal/secret"
 	"github.com/useteploy/teploy/internal/ssh"
 )
 
@@ -65,19 +66,19 @@ const readBackMax = 256 << 20
 // plaintext is not silently failed or passed by ciphertext.
 const ageFloorOverhead = 200
 
-// recipientRE is an X25519 age recipient: the only form teploy generates.
-var recipientRE = regexp.MustCompile(`^age1[0-9a-z]{58}$`)
-
-// ValidateRecipient checks an owner recovery public key.
+// ValidateRecipient accepts a single canonical native recovery recipient.
 func ValidateRecipient(r string) error {
-	if !recipientRE.MatchString(r) {
-		return fmt.Errorf("recipient must be an age public key (age1..., from `teploy backup keygen`)")
+	if isHybridRecipient(r) {
+		if parsed, err := age.ParseHybridRecipient(r); err == nil && parsed.String() == r {
+			return nil
+		}
+	} else if parsed, err := age.ParseX25519Recipient(r); err == nil && parsed.String() == r {
+		return nil
 	}
-	if _, err := age.ParseX25519Recipient(r); err != nil {
-		return fmt.Errorf("recipient is not a valid age public key: %w", err)
-	}
-	return nil
+	return fmt.Errorf("recipient must be one valid native age public key (age1... or age1pq1...)")
 }
+
+func isHybridRecipient(r string) bool { return strings.HasPrefix(r, "age1pq1") }
 
 // Encrypted reports whether objects written with this config are encrypted.
 func (s3 S3Config) Encrypted() bool { return s3.OwnerRecipient != "" }
@@ -90,27 +91,36 @@ type storedObject struct {
 	Encrypted bool
 }
 
-// serverRecipient returns the server's own age public key, creating the
-// identity if the server has none (shared with stored target credentials and
-// the secret store, so a server never grows two).
-func (c *Client) serverRecipient(ctx context.Context) (string, error) {
-	if c.serverRecip != "" {
+// serverRecipient resolves the server identity matching the owner's key type.
+func (c *Client) serverRecipient(ctx context.Context, owner string) (string, error) {
+	if c.serverRecip != "" && isHybridRecipient(c.serverRecip) == isHybridRecipient(owner) {
 		return c.serverRecip, nil
 	}
 	if out, err := c.exec.Run(ctx, "command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 && echo ok"); err != nil || strings.TrimSpace(out) != "ok" {
 		return "", fmt.Errorf("the age tool is not installed on this server, so nothing can be encrypted (run `teploy server backup-preflight --host <server> --install-tools` or `teploy setup`, or apt-get install age)")
 	}
-	id, err := ensureAgeIdentity(ctx, c.exec)
-	if err != nil {
-		return "", err
+	id := secret.PQIdentityPath
+	if isHybridRecipient(owner) {
+		if err := secret.EnsureHybridIdentity(ctx, c.exec); err != nil {
+			return "", err
+		}
+	} else {
+		var err error
+		id, err = ensureAgeIdentity(ctx, c.exec)
+		if err != nil {
+			return "", err
+		}
 	}
 	out, err := c.exec.Run(ctx, "age-keygen -y "+ssh.ShellQuote(id))
 	if err != nil {
 		return "", fmt.Errorf("reading the server's age identity %s: %w", id, err)
 	}
 	r := strings.TrimSpace(out)
-	if !recipientRE.MatchString(r) {
+	if ValidateRecipient(r) != nil {
 		return "", fmt.Errorf("the server's age identity %s did not yield a usable public key", id)
+	}
+	if isHybridRecipient(r) != isHybridRecipient(owner) {
+		return "", fmt.Errorf("cannot mix classical and hybrid age recipients")
 	}
 	c.serverRecip = r
 	return r, nil
@@ -130,7 +140,7 @@ func (c *Client) prepareEncryption(ctx context.Context, s3 S3Config) error {
 	if err := ValidateRecipient(s3.OwnerRecipient); err != nil {
 		return err
 	}
-	_, err := c.serverRecipient(ctx)
+	_, err := c.serverRecipient(ctx, s3.OwnerRecipient)
 	return err
 }
 
@@ -139,7 +149,10 @@ func (c *Client) prepareEncryption(ctx context.Context, s3 S3Config) error {
 // plaintext. Files, not pipes: a pipeline reports only its last command's
 // status, and a truncated stream would upload as a "backup".
 func (c *Client) encryptLocal(ctx context.Context, s3 S3Config, local string) (string, error) {
-	server, err := c.serverRecipient(ctx)
+	if err := ValidateRecipient(s3.OwnerRecipient); err != nil {
+		return "", err
+	}
+	server, err := c.serverRecipient(ctx, s3.OwnerRecipient)
 	if err != nil {
 		return "", err
 	}
@@ -164,11 +177,8 @@ func (c *Client) encryptLocal(ctx context.Context, s3 S3Config, local string) (s
 	return enc, nil
 }
 
-// ageIdentityArgs expands to "-i <path>" for the server's identity, same
-// try-order as ensureAgeIdentity, and to nothing on a host that has none (or only
-// the public-key marker left behind when the key moved). age aborts on a missing
-// -i file, so a clean host recovering with --identity must not pass one.
-const ageIdentityArgs = `$(for p in /etc/teploy/age-key /deployments/.age-key; do if [ -r "$p" ] && grep -q '^AGE-SECRET-KEY-' "$p" 2>/dev/null; then printf -- '-i %s' "$p"; break; fi; done)`
+// ageIdentityArgs supplies all readable server identities to age.
+const ageIdentityArgs = secret.ReadIdentityArgs
 
 // localFacts measures a file: size and SHA-256, in one command.
 func (c *Client) localFacts(ctx context.Context, local string) (int64, string, error) {
@@ -922,7 +932,7 @@ func (c *Client) localRecipient(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	if r := strings.TrimSpace(out); recipientRE.MatchString(r) {
+	if r := strings.TrimSpace(out); ValidateRecipient(r) == nil {
 		return r
 	}
 	return ""

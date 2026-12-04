@@ -1087,6 +1087,27 @@ crontab treats `%` as a newline escape. If a signing secret is configured (see
 unsigned, and `backup schedule` says so on its output so a verifying receiver
 rejecting it doesn't look like a wrong secret.
 
+### Post-quantum age migration
+
+Install the pinned Linux age v1.4.0 tool pair on the host with
+`teploy setup` or `teploy server backup-preflight --host NAME --install-tools`.
+Preflight reports whether hybrid encryption round-trips under the scheduled
+tool path. Classical backups continue to work with age v1.2.1.
+
+Generate the owner key with `teploy backup keygen --type pq` and save it
+offline. The default for Teploy key generation is `--type classical`.
+Set the backup policy's `--recipient` to the new `age1pq1...` public key.
+Teploy probes the host and pairs the owner recipient with the server's
+hybrid key before saving the policy. Keep older owner keys for older objects.
+
+Run `teploy secret rekey-pq --app APP --host NAME` to select hybrid writes on
+the host and re-encrypt that app's existing local secrets and Git credentials.
+Repeat for every app with existing mutable ciphertext. Retrying after an
+interruption is safe. The server keeps both `/etc/teploy/age-key` and
+`/etc/teploy/age-pq-key` readable for historical ciphertext. Both files use
+mode 0600. A DR bundle with `--include-secrets --include-age-key` carries the
+required server keys wrapped to the owner's recovery recipient.
+
 ### Managed secrets (OpenBao provider)
 
 `teploy secret` is provider-abstracted (like `teploy network`): the default

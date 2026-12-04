@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net/url"
 	"regexp"
 	"strings"
@@ -370,6 +371,11 @@ fi
 func WriteFleetPolicy(ctx context.Context, exec ssh.Executor, p FleetPolicy) (string, bool, error) {
 	if err := p.Validate(); err != nil {
 		return "", false, err
+	}
+	if isHybridRecipient(p.Recipient) {
+		if err := NewClient(exec, io.Discard).PrepareEncryption(ctx, S3Config{OwnerRecipient: p.Recipient}); err != nil {
+			return "", false, err
+		}
 	}
 	p.V = "1"
 	payload, err := json.Marshal(p)
