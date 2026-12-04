@@ -91,6 +91,9 @@ func Connect(ctx context.Context, cfg ConnectConfig) (*RemoteExecutor, error) {
 	if home, homeErr := os.UserHomeDir(); homeErr == nil {
 		hostKeyAlgorithms = knownHostKeyAlgorithms(filepath.Join(home, ".ssh", "known_hosts"), host)
 	}
+	if strictHostKeys() && cfg.AcceptNewHost {
+		return nil, fmt.Errorf("--accept-new is incompatible with TEPLOY_SSH_STRICT")
+	}
 	if cfg.AcceptNewHost {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -326,9 +329,11 @@ func (e *RemoteExecutor) User() string {
 	return e.user
 }
 
+func strictHostKeys() bool { return os.Getenv("TEPLOY_SSH_STRICT") == "1" }
+
 // defaultHostKeyCallback returns a known_hosts-based callback. When
 // known_hosts doesn't exist yet it falls back to trust-on-first-use (see
-// acceptNewHostKeyCallback) rather than accepting every key.
+// acceptNewHostKeyCallback) unless strict mode is enabled.
 func defaultHostKeyCallback() (gossh.HostKeyCallback, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -344,6 +349,9 @@ func defaultHostKeyCallback() (gossh.HostKeyCallback, error) {
 
 	knownHostsPath := filepath.Join(home, ".ssh", "known_hosts")
 	if _, err := os.Stat(knownHostsPath); err != nil {
+		if strictHostKeys() || !os.IsNotExist(err) {
+			return nil, fmt.Errorf("load SSH trust store %s: %w", knownHostsPath, err)
+		}
 		// No known_hosts file — fall back to trust-on-first-use rather than
 		// accept-all: record the key on first connect and detect a mismatch on
 		// every connection after. InsecureIgnoreHostKey never records and never

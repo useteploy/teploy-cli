@@ -3280,3 +3280,11 @@ in README/CHANGELOG):
   authority; revisit if deploy hooks or host binds interact.
 - **Timer auto-install**: offered best-effort after `config source key`
   only (`--no-timer` skips); `teploy setup` does not install it yet.
+
+### CLI staging release signing
+
+The staging release workflow binds the full archive and checksum matrix to
+an Ed25519 and ML-DSA-65 signed manifest. See
+[release signing](docs/release-signing.md) for provisioning and promotion.
+The production release and installer findings above remain open pending
+production adoption.

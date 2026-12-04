@@ -374,3 +374,39 @@ func TestTOFU_RealConcurrentFirstConnects(t *testing.T) {
 		t.Fatalf("known_hosts does not parse after the race: %v", err)
 	}
 }
+
+func TestStrictHostKeyPolicy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("TEPLOY_SSH_STRICT", "1")
+	if _, err := defaultHostKeyCallback(); err == nil {
+		t.Fatal("strict mode accepted a missing store")
+	}
+	path := filepath.Join(home, ".ssh", "known_hosts")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	key := testPublicKey(t)
+	line := knownhosts.Line([]string{"server.test"}, key) + "\n"
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check, err := defaultHostKeyCallback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &net.TCPAddr{IP: net.ParseIP("192.0.2.5"), Port: 22}
+	if err := check("server.test:22", remote, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := check("unknown.test:22", remote, key); err == nil {
+		t.Fatal("strict mode accepted an unknown host")
+	}
+	if err := check("server.test:22", remote, testPublicKey(t)); err == nil {
+		t.Fatal("strict mode accepted a changed key")
+	}
+	if got := strings.Join(ExternalSSHArgs("server.test", "", true), " "); !strings.Contains(got, "StrictHostKeyChecking=yes") || strings.Contains(got, "accept-new") {
+		t.Fatalf("external SSH must use strict verification: %s", got)
+	}
+}
