@@ -58,14 +58,14 @@ func TestLinuxAgeMigration(t *testing.T) {
 	const old = "/deployments/migration/secrets/OLD.age"
 	const mutable = "/deployments/migration/secrets/DB.age"
 	const gitToken = "/etc/teploy/apps/migration/token.age"
-	run(t, "mkdir -p /deployments/migration/secrets /etc/teploy")
+	run(t, "mkdir -p /deployments/migration/secrets")
 	write(t, "/deployments/migration/state.json", `{"schema_version":2}`, 0600)
 	classical, err := age.GenerateX25519Identity()
 	must(t, err)
 	owner, err := age.GenerateHybridIdentity()
 	must(t, err)
 	t.Run("classical legacy read write and backup", func(t *testing.T) {
-		write(t, "/deployments/.age-key", classical.String()+"\n", 0600)
+		write(t, "/deployments/.age-key", "# public key: "+classical.Recipient().String()+"\n"+classical.String()+"\n", 0600)
 		must(t, secrets.Set(ctx, app, "OLD", value))
 		got, err := secrets.Get(ctx, app, "OLD")
 		must(t, err)
@@ -76,7 +76,20 @@ func TestLinuxAgeMigration(t *testing.T) {
 		write(t, work+"/legacy", value, 0600)
 		_, err = client.encryptLocal(ctx, S3Config{OwnerRecipient: classical.Recipient().String()}, work+"/legacy")
 		must(t, err)
-		run(t, "mv /deployments/.age-key /etc/teploy/age-key")
+		action, err := secret.MigrateIdentity(ctx, host, io.Discard, "")
+		must(t, err)
+		if !strings.HasPrefix(action, "moved the age identity") {
+			t.Fatal(action)
+		}
+	})
+	t.Run("classical identity can be exported to classical recovery", func(t *testing.T) {
+		m, err := client.CreateBundle(ctx, BundleOptions{
+			App: app, IncludeSecrets: true, IncludeAgeKey: true, OwnerRecipient: classical.Recipient().String(),
+		}, DirBundleStore{Root: work + "/classical-bundles"})
+		must(t, err)
+		if !m.Secrets.AgeKeyWrapped || m.Secrets.AgeWriteMode != "classical" {
+			t.Fatal("classical export did not record its key and write mode")
+		}
 	})
 	oldCipher := read(t, old)
 	t.Run("mixed or invalid recipient rejected", func(t *testing.T) {
@@ -134,6 +147,7 @@ func TestLinuxAgeMigration(t *testing.T) {
 			t.Fatal("failed replacement changed existing ciphertext")
 		}
 		t.Setenv("PATH", originalPath)
+		must(t, os.Remove(work+"/age"))
 		must(t, secrets.Rekey(ctx, app))
 		must(t, gitsource.Rekey(ctx, host, app))
 		must(t, secrets.Set(ctx, app, "NEW", value))
@@ -178,13 +192,29 @@ cp "$OBJECT" "$4"
 		}
 	})
 
+	t.Run("dormant hybrid identity requires hybrid recovery", func(t *testing.T) {
+		run(t, "rm "+secret.ActivePQPath)
+		defer func() { must(t, secret.ActivateHybridWrites(ctx, host)) }()
+		store := DirBundleStore{Root: work + "/dormant-bundles"}
+		opts := BundleOptions{App: app, IncludeSecrets: true, IncludeAgeKey: true, OwnerRecipient: classicalPolicy.Recipient}
+		if _, err := client.CreateBundle(ctx, opts, store); err == nil || !strings.Contains(err.Error(), "refusing to wrap a hybrid age private key under a classical recovery recipient") {
+			t.Fatalf("classical recovery with a dormant hybrid identity: %v", err)
+		}
+		opts.OwnerRecipient = pqPolicy.Recipient
+		m, err := client.CreateBundle(ctx, opts, store)
+		must(t, err)
+		if m.Secrets.AgeWriteMode != "classical" {
+			t.Fatal("key presence was mistaken for active hybrid writes")
+		}
+	})
+
 	t.Run("fresh host DR restores both generations", func(t *testing.T) {
 		store := DirBundleStore{Root: work + "/bundles"}
 		m, err := client.CreateBundle(ctx, BundleOptions{
 			App: app, IncludeSecrets: true, IncludeAgeKey: true, OwnerRecipient: pqPolicy.Recipient,
 		}, store)
 		must(t, err)
-		run(t, "rm -rf /etc/teploy /deployments/"+app)
+		run(t, "rm -rf /etc/teploy /deployments/.age-key /deployments/"+app)
 		opts := BundleRestoreOptions{App: app, ID: m.ID, Identity: work + "/owner"}
 		_, err = client.RestoreBundleIsolated(ctx, opts, store)
 		must(t, err)
@@ -198,6 +228,18 @@ cp "$OBJECT" "$4"
 			if got != value {
 				t.Fatalf("restored secret %s differs", key)
 			}
+		}
+		if m.Secrets.AgeWriteMode != "hybrid" {
+			t.Fatal("source hybrid write mode was not recorded")
+		}
+		must(t, secrets.Set(ctx, app, "AFTER_CUTOVER", value))
+		_, err = gitsource.SetToken(ctx, host, app, "fixture", []byte(value))
+		must(t, err)
+		for _, p := range []string{"/deployments/migration/secrets/AFTER_CUTOVER.age", "/etc/teploy/apps/migration/token.age"} {
+			if run(t, "age -d -i "+secret.PQIdentityPath+" "+q(p)) != value {
+				t.Fatalf("new ciphertext did not decrypt with the hybrid identity: %s", p)
+			}
+			run(t, "! age -d -i "+secret.IdentityPath+" "+q(p)+" >/dev/null 2>&1")
 		}
 		for _, p := range []string{secret.IdentityPath, secret.PQIdentityPath} {
 			if strings.TrimSpace(run(t, "stat -c %a "+q(p))) != "600" {

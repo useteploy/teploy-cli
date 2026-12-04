@@ -241,7 +241,7 @@ func TestInstallBundledKeyScript(t *testing.T) {
 	s := newShellSandbox(t)
 	src := filepath.Join(s.dir, "bundled-key")
 	s.keygen(t, src)
-	script := fmt.Sprintf(s.rewrite(installBundledKeyScript), quote(src))
+	script := fmt.Sprintf(s.rewrite(installBundledKeyScript), quote(src), "classical")
 	out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput()
 	if err != nil {
 		t.Fatalf("install: %v: %s", err, out)
@@ -252,7 +252,7 @@ func TestInstallBundledKeyScript(t *testing.T) {
 	// A second install must fail (ln refuses to replace), never swap keys.
 	other := filepath.Join(s.dir, "other-key")
 	s.keygen(t, other)
-	script2 := fmt.Sprintf(s.rewrite(installBundledKeyScript), quote(other))
+	script2 := fmt.Sprintf(s.rewrite(installBundledKeyScript), quote(other), "classical")
 	if out, err := exec.Command("/bin/sh", "-c", script2).CombinedOutput(); err == nil {
 		t.Fatalf("a key already exists; install must fail, got %q", out)
 	}
@@ -264,3 +264,28 @@ func TestInstallBundledKeyScript(t *testing.T) {
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+
+func TestMigrateIdentityRendersPrivilegePrefixes(t *testing.T) {
+	for _, sudo := range []string{"", "sudo "} {
+		t.Run(strings.TrimSpace(sudo)+" migration", func(t *testing.T) {
+			mock := ssh.NewMockExecutor("host",
+				ssh.MockCommand{Match: locateIdentityScript, Output: identityLegacy},
+				ssh.MockCommand{Match: "set -e; umask 077; ", Output: "migrated"},
+				ssh.MockCommand{Match: sudo + "chown ", Output: ""},
+			)
+			if _, err := MigrateIdentity(context.Background(), mock, os.Stderr, sudo); err != nil {
+				t.Fatal(err)
+			}
+			for _, call := range mock.Calls {
+				if strings.Contains(call, "%!") {
+					t.Fatalf("invalid format expansion: %s", call)
+				}
+			}
+			for _, want := range []string{sudo + "mkdir -p ", sudo + "chown "} {
+				if !strings.Contains(mock.Calls[1], want) {
+					t.Fatalf("migration is missing %q", want)
+				}
+			}
+		})
+	}
+}

@@ -29,6 +29,9 @@ func TestSetupCmd_HardenFlagNaming(t *testing.T) {
 func TestSetupServer(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0, build abc123"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -112,6 +115,9 @@ func TestSetupServer(t *testing.T) {
 func TestSetupServer_InstallDocker(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Err: fmt.Errorf("not found"), Once: true},
 		ssh.MockCommand{Match: "which curl", Output: "/usr/bin/curl"},
 		ssh.MockCommand{Match: "sh -c", Output: ""},                               // install stream
@@ -154,6 +160,9 @@ func TestSetupServer_InstallDocker(t *testing.T) {
 func TestSetupServer_CaddyAlreadyRunning(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -198,6 +207,9 @@ func TestSetupServer_CaddyUpgradePreservesNetworksAndCaddyfile(t *testing.T) {
 	// Caddyfile, and reattach non-teploy networks.
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -295,6 +307,9 @@ func TestSetupServer_PreservesForeignMountsOnRecreate(t *testing.T) {
 
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -354,6 +369,9 @@ func TestSetupServer_PreservesForeignMountsOnRecreate(t *testing.T) {
 func TestSetupServer_MigratesLegacyFileMount(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -414,6 +432,9 @@ func TestSetupServer_MigratesLegacyFileMount(t *testing.T) {
 func TestSetupServer_MigratesMissingStaticMount(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -465,6 +486,9 @@ func TestSetupServer_MigratesMissingStaticMount(t *testing.T) {
 func TestSetupServer_UFWActive(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -658,6 +682,9 @@ func TestSetupServer_PreflightListsStagesAndAffectedResources(t *testing.T) {
 
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -697,6 +724,9 @@ func TestSetupServer_InterruptedRunIsResumable(t *testing.T) {
 	// happened on the server.
 	phase1 := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -724,6 +754,9 @@ func TestSetupServer_InterruptedRunIsResumable(t *testing.T) {
 		ssh.MockCommand{Match: "command -v aws", Output: "/usr/bin/aws"},
 		ssh.MockCommand{Match: "which age", Output: "/usr/bin/age"},
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -782,6 +815,9 @@ func TestSetupServer_InterruptedRunIsResumable(t *testing.T) {
 func TestSetupServer_ConnectionLossRecoversMidStage(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "whoami", Output: "root"},
+		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
+		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "absent"},
+		ssh.MockCommand{Match: "set -e; umask 077; mkdir -p '/etc/teploy'"},
 		ssh.MockCommand{Match: "docker --version", Output: "Docker version 24.0.0"},
 		ssh.MockCommand{Match: "rsync --version", Output: "rsync  version 3.2.7"},
 		ssh.MockCommand{Match: "for t in git python3", Output: ""},
@@ -795,7 +831,6 @@ func TestSetupServer_ConnectionLossRecoversMidStage(t *testing.T) {
 		ssh.MockCommand{Match: "docker info", Output: ""},
 		// First attempt at the network stage dies with a transport
 		// error; the redialed retry finds the network (inspect OK).
-		ssh.MockCommand{Match: "if [ -r '/deployments/.age-key' ]", Output: "no"},
 		ssh.MockCommand{Match: "docker network inspect teploy", Err: errors.New("ssh: connection reset by peer"), Once: true},
 		ssh.MockCommand{Match: "docker network inspect teploy", Output: "teploy"},
 		ssh.MockCommand{Match: "mkdir", Output: ""},

@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -117,6 +118,8 @@ type SecretsRecord struct {
 	// the owner's recovery key only: restoring it needs `dr restore --identity`.
 	// A bundle with AgeKeyIncluded and not this is from before G1 (plain member).
 	AgeKeyWrapped bool `json:"age_key_wrapped,omitempty"`
+	// AgeWriteMode records the active writer separately from the bundled keys.
+	AgeWriteMode string `json:"age_write_mode,omitempty"`
 	// Included lists the secret-material members inside the bundle
 	// (populated only in "encrypted" mode).
 	Included []string `json:"included,omitempty"`
@@ -669,24 +672,12 @@ func (c *Client) CreateBundle(ctx context.Context, opts BundleOptions, store Bun
 			cleanup()
 			return nil, err
 		}
-		// Stream all keys that may be needed for mixed-generation app data.
-		// The private keys never become plaintext files in the workspace.
-		wrapped := ws + "/age-key" + ageSuffix
-		cmd := `set -euo pipefail; umask 077; set --`
-		if keyPath != "" {
-			cmd += " " + ssh.ShellQuote(keyPath)
-		}
-		cmd += `; if [ -e /etc/teploy/age-pq-key ]; then
-  [ -r /etc/teploy/age-pq-key ]
-  set -- "$@" /etc/teploy/age-pq-key
-fi
-[ "$#" -gt 0 ]
-for p do [ -s "$p" ]; done
-cat "$@" | age -r ` + ssh.ShellQuote(opts.OwnerRecipient) + " -o " + ssh.ShellQuote(wrapped)
-		if _, err := c.exec.Run(ctx, "bash -c "+ssh.ShellQuote(cmd)); err != nil {
+		mode, err := wrapBundleAgeKeys(ctx, c.exec, keyPath, opts.OwnerRecipient, ws+"/age-key"+ageSuffix)
+		if err != nil {
 			cleanup()
-			return nil, fmt.Errorf("wrapping the age keys to the recovery key: %w", err)
+			return nil, err
 		}
+		m.Secrets.AgeWriteMode = mode
 		m.Secrets.AgeKeyIncluded = true
 		m.Secrets.AgeKeyWrapped = true
 		if !opts.IncludeSecrets {
@@ -909,6 +900,46 @@ cat "$@" | age -r ` + ssh.ShellQuote(opts.OwnerRecipient) + " -o " + ssh.ShellQu
 	cleanup()
 	fmt.Fprintf(c.out, "DR bundle created: %s\n", id)
 	return m, nil
+}
+
+// Check the recipient in the same command that selects the keys to export.
+func wrapBundleAgeKeys(ctx context.Context, exec ssh.Executor, classicalPath, recipient, wrapped string) (string, error) {
+	cmd := `set -euo pipefail; umask 077; set --`
+	if classicalPath != "" {
+		cmd += " " + ssh.ShellQuote(classicalPath)
+	}
+	cmd += `; hybrid=` + ssh.ShellQuote(secret.PQIdentityPath) + `
+marker=` + ssh.ShellQuote(secret.ActivePQPath) + `
+recipient=` + ssh.ShellQuote(recipient) + `
+mode=classical
+if [ -e "$marker" ]; then mode=hybrid; fi
+if [ -e /etc/teploy ] && [ ! -x /etc/teploy ]; then
+  echo 'cannot inspect /etc/teploy for the hybrid age identity' >&2
+  exit 1
+fi
+if [ -e "$hybrid" ] || [ -L "$hybrid" ]; then
+  case "$recipient" in
+    age1pq1*) ;;
+    *) echo 'refusing to wrap a hybrid age private key under a classical recovery recipient' >&2; exit 1;;
+  esac
+  set -- "$@" "$hybrid"
+elif [ "$mode" = hybrid ]; then
+  echo 'hybrid age writes are active but the hybrid identity is missing' >&2
+  exit 1
+fi
+[ "$#" -gt 0 ]
+for p do [ -r "$p" ] && [ -s "$p" ] || exit 1; done
+cat "$@" | age -r "$recipient" -o ` + ssh.ShellQuote(wrapped) + `
+printf '%s\n' "$mode"`
+	var stdout, stderr bytes.Buffer
+	if err := exec.RunStream(ctx, "bash -c "+ssh.ShellQuote(cmd), &stdout, &stderr); err != nil {
+		return "", fmt.Errorf("wrapping the age keys to the recovery key: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	mode := strings.TrimSpace(stdout.String())
+	if mode != "classical" && mode != "hybrid" {
+		return "", fmt.Errorf("wrapping the age keys: unrecognized write mode")
+	}
+	return mode, nil
 }
 
 func (c *Client) buildRecoveryPlan(opts BundleOptions, m *BundleManifest) RecoveryPlan {

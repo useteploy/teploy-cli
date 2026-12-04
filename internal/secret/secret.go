@@ -275,18 +275,25 @@ func (m *Manager) Remove(ctx context.Context, app, key string) (bool, error) {
 	if err := ValidateKey(key); err != nil {
 		return false, err
 	}
-	path := secretPath(app, key)
-	exists, err := remoteFileExists(ctx, m.exec, path)
+	const script = `[ -d "${1%/*}" ] || { echo absent; exit 0; }
+` + secretFileLock + `if [ -e "$p" ]; then
+  rm -f -- "$p"
+  echo removed
+else
+  echo absent
+fi`
+	out, err := m.exec.Run(ctx, "sh -c "+shell(script)+" sh "+shell(secretPath(app, key)))
 	if err != nil {
-		return false, err
-	}
-	if !exists {
-		return false, nil
-	}
-	if _, err := m.exec.Run(ctx, "rm -f "+ssh.ShellQuote(path)); err != nil {
 		return false, fmt.Errorf("removing secret %s: %w", key, err)
 	}
-	return true, nil
+	switch strings.TrimSpace(out) {
+	case "removed":
+		return true, nil
+	case "absent":
+		return false, nil
+	default:
+		return false, fmt.Errorf("removing secret %s: unrecognized output framing", key)
+	}
 }
 
 // Rotate generates a new random value for a key and re-encrypts it.

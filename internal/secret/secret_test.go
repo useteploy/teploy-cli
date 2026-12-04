@@ -189,49 +189,21 @@ func TestEnsureAge_AlreadyInstalled(t *testing.T) {
 }
 
 func TestRemove(t *testing.T) {
-	mock := ssh.NewMockExecutor("1.2.3.4",
-		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "legacy"},
-		ssh.MockCommand{Match: "if [ ! -e '/deployments/myapp/secrets/DB_PASS.age' ]", Output: "present"},
-		ssh.MockCommand{Match: "rm -f '/deployments/myapp/secrets/DB_PASS.age'", Output: ""},
-	)
-
-	mgr := NewManager(mock)
-	removed, err := mgr.Remove(context.Background(), "myapp", "DB_PASS")
-	if err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if !removed {
-		t.Error("Remove reported nothing removed for an existing secret")
-	}
-
-	found := false
-	for _, call := range mock.Calls {
-		if strings.HasPrefix(call, "rm -f ") {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("expected the secret file to be deleted")
-	}
-}
-
-func TestRemove_NotSet(t *testing.T) {
-	mock := ssh.NewMockExecutor("1.2.3.4",
-		ssh.MockCommand{Match: "if [ ! -e '/deployments/myapp/secrets/GONE.age' ]", Output: "absent"},
-	)
-
-	mgr := NewManager(mock)
-	removed, err := mgr.Remove(context.Background(), "myapp", "GONE")
-	if err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-	if removed {
-		t.Error("Remove reported a removal for a secret that was never set")
-	}
-	for _, call := range mock.Calls {
-		if strings.HasPrefix(call, "rm -f ") {
-			t.Errorf("unexpected delete for a missing secret: %q", call)
-		}
+	for _, status := range []string{"removed", "absent"} {
+		t.Run(status, func(t *testing.T) {
+			mock := ssh.NewMockExecutor("1.2.3.4",
+				ssh.MockCommand{Match: "sh -c ", Output: status},
+			)
+			removed, err := NewManager(mock).Remove(context.Background(), "myapp", "DB_PASS")
+			if err != nil || removed != (status == "removed") {
+				t.Fatalf("Remove = %v, %v", removed, err)
+			}
+			call := mock.Calls[0]
+			lock, check, unlink := strings.Index(call, "flock -x 9"), strings.Index(call, "[ -e"), strings.Index(call, "rm -f --")
+			if lock < 0 || check <= lock || unlink <= check {
+				t.Fatalf("expected the shared lock before checking and unlinking: %s", call)
+			}
+		})
 	}
 }
 
