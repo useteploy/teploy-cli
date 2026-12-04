@@ -1,9 +1,14 @@
 package releasesign
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -51,7 +56,7 @@ func TestSignedManifestRejections(t *testing.T) {
 		if target.OS == "" {
 			continue
 		}
-		data := []byte(target.Filename)
+		data := fixtureArchive(t, target)
 		if err := os.WriteFile(filepath.Join(dir, target.Filename), data, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -150,4 +155,52 @@ func TestCanonicalVersion(t *testing.T) {
 			t.Fatalf("rejected canonical version %q", valid)
 		}
 	}
+}
+
+func fixtureArchive(t *testing.T, target Target) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	switch target.OS {
+	case "windows":
+		exe := make([]byte, 70)
+		copy(exe, "MZ")
+		binary.LittleEndian.PutUint32(exe[60:], 64)
+		copy(exe[64:], "PE\x00\x00")
+		binary.LittleEndian.PutUint16(exe[68:], map[string]uint16{"amd64": 0x8664, "arm64": 0xaa64}[target.Arch])
+		archive := zip.NewWriter(&data)
+		member, err := archive.Create("teploy.exe")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := member.Write(exe); err != nil {
+			t.Fatal(err)
+		}
+		if err := archive.Close(); err != nil {
+			t.Fatal(err)
+		}
+	case "darwin", "linux":
+		exe := make([]byte, 20)
+		if target.OS == "darwin" {
+			copy(exe, "\xcf\xfa\xed\xfe")
+			binary.LittleEndian.PutUint32(exe[4:], map[string]uint32{"amd64": 0x01000007, "arm64": 0x0100000c}[target.Arch])
+		} else {
+			copy(exe, "\x7fELF\x02\x01")
+			binary.LittleEndian.PutUint16(exe[18:], map[string]uint16{"amd64": 62, "arm64": 183}[target.Arch])
+		}
+		compressed := gzip.NewWriter(&data)
+		archive := tar.NewWriter(compressed)
+		if err := archive.WriteHeader(&tar.Header{Name: "teploy", Mode: 0755, Size: int64(len(exe))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archive.Write(exe); err != nil {
+			t.Fatal(err)
+		}
+		if err := archive.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := compressed.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return data.Bytes()
 }

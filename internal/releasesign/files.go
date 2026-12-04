@@ -84,12 +84,17 @@ func (m Manifest) VerifyChecksums(path string) error {
 			expected[t.Filename] = t.SHA256
 		}
 	}
+	seen := make(map[string]bool)
 	lines := bufio.NewScanner(strings.NewReader(string(raw)))
 	for lines.Scan() {
 		fields := strings.Fields(lines.Text())
+		if len(fields) == 2 && seen[fields[1]] {
+			return fmt.Errorf("duplicate checksum entry for %s", fields[1])
+		}
 		if len(fields) != 2 || expected[fields[1]] == "" || expected[fields[1]] != fields[0] {
 			return errors.New("checksums.txt differs from signed archive matrix")
 		}
+		seen[fields[1]] = true
 		delete(expected, fields[1])
 	}
 	if len(expected) != 0 {

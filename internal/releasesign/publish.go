@@ -110,6 +110,13 @@ func (r *Root) CoSign(raw, ed, approvalData, gateData, seed []byte, tag, revisio
 	if _, err := m.VerifyDistribution(dir, filepath.Join(dir, "checksums.txt")); err != nil {
 		return nil, err
 	}
+	for _, target := range m.Targets {
+		if target.OS != "" {
+			if err := target.validateArchive(filepath.Join(dir, target.Filename)); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if len(seed) != mldsa65.SeedSize {
 		return nil, errors.New("invalid ML-DSA-65 seed length")
 	}

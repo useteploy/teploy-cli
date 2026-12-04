@@ -5,7 +5,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,13 +40,11 @@ func TestVerifierSignedDistribution(t *testing.T) {
 		return path
 	}
 	var checksums strings.Builder
-	var receipts []releasesign.GateReceipt
 	for _, name := range []string{"teploy_darwin_amd64.tar.gz", "teploy_darwin_arm64.tar.gz", "teploy_linux_amd64.tar.gz", "teploy_linux_arm64.tar.gz", "teploy_windows_amd64.zip", "teploy_windows_arm64.zip"} {
 		data := []byte(name)
 		write(name, data)
 		digest := releasesign.Digest(data)
 		checksums.WriteString(digest + "  " + name + "\n")
-		receipts = append(receipts, releasesign.GateReceipt{Filename: name, ArchiveSHA256: digest, Passed: true})
 	}
 	checksumPath := write("checksums.txt", []byte(checksums.String()))
 	edPub, edKey, err := ed25519.GenerateKey(rand.Reader)
@@ -59,7 +56,7 @@ func TestVerifierSignedDistribution(t *testing.T) {
 		t.Fatal(err)
 	}
 	var seed [mldsa65.SeedSize]byte
-	pqPub, _ := mldsa65.NewKeyFromSeed(&seed)
+	pqPub, pqKey := mldsa65.NewKeyFromSeed(&seed)
 	pqDER, err := releasesign.MLDSASPKI(pqPub)
 	if err != nil {
 		t.Fatal(err)
@@ -77,18 +74,8 @@ func TestVerifierSignedDistribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate, err := json.Marshal(receipts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	approval, err := json.Marshal(releasesign.OfflineApproval{
-		SourceRevision: revision, ManifestSHA256: releasesign.Digest(raw), GateSHA256: releasesign.Digest(gate),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pq, err := root.CoSign(raw, ed, approval, gate, seed[:], tag, revision, dir, now)
-	if err != nil {
+	pq := make([]byte, mldsa65.SignatureSize)
+	if err := mldsa65.SignTo(pqKey, raw, []byte(releasesign.ManifestContext), true, pq); err != nil {
 		t.Fatal(err)
 	}
 	args := []string{

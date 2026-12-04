@@ -24,7 +24,10 @@ Provision the verifier and the exact root bytes out of band. Authenticate both
 using the provisioning record. Set `CLI_STAGING_ROOT_JSON` and
 `CLI_STAGING_ED25519_PKCS8_BASE64` in the protected `cli-staging-release`
 GitHub environment as a variable and secret, respectively. Limit the
-environment to the staging branch and require approval. Keep the ML-DSA-65
+environment to the staging branch and require approval. Provide
+`CLI_STAGING_DISTRIBUTION_TOKEN` with write access to the staging distribution
+repositories. Provision their `staging` branches and protect production
+branches from that token. Keep the ML-DSA-65
 seed offline. Root rotation requires independently provisioning the new root
 with an increased epoch before verifying a release signed by its keys.
 
@@ -41,7 +44,7 @@ persistent sequence or root rollback state.
 ## Prepare and co-sign
 
 1. Dispatch `prepare` with the staging tag. CI tests the source, builds once
-   with GoReleaser, checks the six archive executables' format and architecture,
+   with GoReleaser, validates every member of the six archives and checks the executables' format and architecture,
    hashes the exact archives and stages an Ed25519-signed draft and gate
    receipt.
 2. Transfer the draft assets and receipt to the offline custodian. Independently
@@ -56,7 +59,7 @@ persistent sequence or root rollback state.
 
 3. Run the co-signer offline using the independently provisioned root and
    approved Git revision. It checks the publisher signature, approval,
-   passing exact-archive receipts and every artifact digest before signing.
+   passing exact-archive receipts, every artifact digest, and archive structure before signing.
 
    ```sh
    teploy-release cosign root.json "$TAG" "$APPROVED_REVISION" artifacts approval.json gate.json offline.seed
@@ -65,9 +68,12 @@ persistent sequence or root rollback state.
 
 4. Dispatch `promote` with the same tag and the base64 signature. CI fetches the
    draft assets and verifies both signatures, the checksum file and all six
-   downloaded archives. The staging Homebrew and Scoop files ship together as
-   `staging-distribution.tar.gz` in the verified prerelease. The production tap
-   and bucket are outside this workflow.
+   downloaded archives. Before publication and again from the live prerelease,
+   CI requires exactly six archives, `checksums.txt`, `manifest.json`, both
+   detached signatures and `gate.json`. It then renders the Homebrew and Scoop
+   manifests from the verified published assets and updates both `staging`
+   refs. To retry a distribution failure, dispatch `promote` for the published
+   tag again while its signed manifest is still valid.
 
 ## Verify before extraction
 

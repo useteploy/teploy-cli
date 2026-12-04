@@ -18,6 +18,7 @@ permissions:
   contents: read
 
 concurrency:
+  # All tags share the two staging distribution refs.
   group: signed-staging-release
   cancel-in-progress: false
 
@@ -47,11 +48,15 @@ jobs:
           printf '%s' "$STAGING_ROOT" > "$RUNNER_TEMP/root.json"
           go build -o "$RUNNER_TEMP/teploy-release" ./cmd/teploy-release
           go build -o "$RUNNER_TEMP/teploy-verify" ./cmd/teploy-verify
-      - name: Gate source and prepare disposable local version tag
-        if: inputs.phase == 'prepare'
+      - name: Gate source and signing interoperability
         run: |
           go test ./...
           go vet ./...
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src golang:1.26-alpine3.23 \
+            sh -ec 'apk add --no-cache bash python3 ruby openssl git tar && git config --global --add safe.directory /src && bash scripts/test-release-signing.sh'
+      - name: Prepare disposable local version tag
+        if: inputs.phase == 'prepare'
+        run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release already exists" >&2
             exit 1
@@ -76,38 +81,66 @@ jobs:
           trap 'rm -f "$key"' EXIT
           printf '%s' "$ED_KEY" | base64 --decode > "$key"
           unset ED_KEY
-          python3 scripts/gate-release-archives.py dist > dist/gate.json
+          python3 scripts/gate-release-archives.py dist "$RUNNER_TEMP/teploy-release" > dist/gate.json
           "$RUNNER_TEMP/teploy-release" assemble "$RUNNER_TEMP/root.json" "$TAG" "$GITHUB_SHA" "$GITHUB_RUN_NUMBER" dist "$key"
           gh release create "$TAG" dist/teploy_*.tar.gz dist/teploy_*.zip dist/checksums.txt \
             dist/manifest.json dist/manifest.ed25519.sig dist/gate.json \
             --draft --prerelease --target "$GITHUB_SHA" --title "$TAG" \
             --notes "Staging candidate for $GITHUB_SHA. Requires offline co-signature."
-      - name: Upload offline signature and verify draft downloads
+      - name: Verify complete draft and publish staging release
         if: inputs.phase == 'promote'
         env:
           SIGNATURE: ${{ inputs.signature }}
         run: |
-          [[ "$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft and .isPrerelease')" == true ]]
+          state=$(gh release view "$TAG" --json isDraft,isPrerelease --jq '[.isDraft,.isPrerelease] | @tsv')
+          case "$state" in
+            $'false\ttrue') exit 0 ;; # Retry distribution from a published prerelease.
+            $'true\ttrue') ;;
+            *) echo "Expected staging prerelease" >&2; exit 1 ;;
+          esac
           if git rev-parse --verify --quiet "refs/tags/$TAG"; then
             echo "Staging tag already exists" >&2
             exit 1
           fi
-          target=$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)
-          mkdir -p staged distribution/homebrew-tap distribution/scoop-bucket
-          printf '%s' "$SIGNATURE" | base64 --decode > manifest.mldsa65.sig
-          [[ "$(wc -c < manifest.mldsa65.sig)" -eq 3309 ]]
-          gh release upload "$TAG" manifest.mldsa65.sig --clobber
-          gh release download "$TAG" --dir staged --pattern 'teploy_*' --pattern 'manifest.*' --pattern checksums.txt
-          python3 scripts/render-distribution.py --verifier "$RUNNER_TEMP/teploy-verify" \
-            --root "$RUNNER_TEMP/root.json" --tag "$TAG" --artifacts staged \
-            --tap distribution/homebrew-tap --bucket distribution/scoop-bucket
-          revision=$(jq -er .source_revision staged/manifest.json)
-          [[ "$revision" == "$target" ]]
-          ruby -c distribution/homebrew-tap/teploy.rb
-          python3 -m json.tool distribution/scoop-bucket/teploy.json >/dev/null
-      - name: Publish verified staging assets and update staging distribution
+          printf '%s' "$SIGNATURE" | base64 --decode > "$RUNNER_TEMP/manifest.mldsa65.sig"
+          [[ "$(wc -c < "$RUNNER_TEMP/manifest.mldsa65.sig")" -eq 3309 ]]
+          gh release upload "$TAG" "$RUNNER_TEMP/manifest.mldsa65.sig" --clobber
+          bash scripts/verify-staging-release.sh draft
+          gh release edit "$TAG" --draft=false --latest=false
+      - name: Download and verify the published release
+        if: inputs.phase == 'promote'
+        run: bash scripts/verify-staging-release.sh published
+      - name: Check out the staging Homebrew tap
+        if: inputs.phase == 'promote'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: useteploy/homebrew-tap
+          ref: refs/heads/staging
+          token: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN }}
+          path: distribution/homebrew-tap
+      - name: Check out the staging Scoop bucket
+        if: inputs.phase == 'promote'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: useteploy/scoop-bucket
+          ref: refs/heads/staging
+          token: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN }}
+          path: distribution/scoop-bucket
+      - name: Render, validate and update staging distribution
         if: inputs.phase == 'promote'
         run: |
-          tar -czf staging-distribution.tar.gz -C distribution homebrew-tap scoop-bucket
-          gh release upload "$TAG" staging-distribution.tar.gz --clobber
-          gh release edit "$TAG" --draft=false --latest=false
+          python3 scripts/render-distribution.py --verifier "$RUNNER_TEMP/teploy-verify" \
+            --root "$RUNNER_TEMP/root.json" --tag "$TAG" --artifacts "$RUNNER_TEMP/published" \
+            --tap distribution/homebrew-tap --bucket distribution/scoop-bucket
+          ruby -c distribution/homebrew-tap/teploy.rb
+          python3 -m json.tool distribution/scoop-bucket/teploy.json >/dev/null
+          for entry in homebrew-tap:teploy.rb scoop-bucket:teploy.json; do
+            repo="distribution/${entry%:*}"
+            git -C "$repo" config user.name 'github-actions[bot]'
+            git -C "$repo" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git -C "$repo" add -- "${entry#*:}"
+            if ! git -C "$repo" diff --cached --quiet; then
+              git -C "$repo" commit -m "Update teploy staging to $TAG"
+              git -C "$repo" push origin HEAD:refs/heads/staging
+            fi
+          done

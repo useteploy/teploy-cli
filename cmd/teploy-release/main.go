@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +20,7 @@ import (
 const usage = `teploy-release keygen-ed PRIVATE.pkcs8 PUBLIC.der
 teploy-release keygen-pq PRIVATE.seed PUBLIC.der
 teploy-release root EPOCH ED-PUBLIC.der PQ-PUBLIC.der ROOT.json
+teploy-release gate ARTIFACT-DIR
 teploy-release assemble ROOT.json TAG REVISION SEQUENCE ARTIFACT-DIR PRIVATE.pkcs8
 teploy-release cosign ROOT.json TAG APPROVED-REVISION ARTIFACT-DIR APPROVAL.json GATE.json PRIVATE.seed`
 
@@ -104,6 +106,20 @@ func run(args []string, now time.Time) error {
 			return err
 		}
 		return writeNew(args[4], raw, 0644)
+	case "gate":
+		if len(args) != 2 {
+			break
+		}
+		receipts, err := releasesign.GateArchives(args[1])
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(receipts)
+		if err != nil {
+			return err
+		}
+		_, err = os.Stdout.Write(raw)
+		return err
 	case "assemble":
 		if len(args) != 7 {
 			break

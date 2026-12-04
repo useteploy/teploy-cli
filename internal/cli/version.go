@@ -18,7 +18,8 @@ type versionDTO struct {
 }
 
 func newVersionCmd(flags *Flags, version string) *cobra.Command {
-	return &cobra.Command{
+	var strictSSH bool
+	cmd := &cobra.Command{
 		Use:   "version",
 		Short: "Show teploy version",
 		Long: `Show teploy version.
@@ -28,9 +29,15 @@ the machine_interface number (fail closed if a consumer supports less),
 and the capability tokens this build advertises. One call replaces
 help-text scraping as the compatibility check.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if strictSSH {
+				_, err := fmt.Fprintln(cmd.OutOrStdout(), "teploy-ssh-strict-v1")
+				return err
+			}
 			return writeVersion(cmd.OutOrStdout(), version, flags.JSON)
 		},
 	}
+	cmd.Flags().BoolVar(&strictSSH, "ssh-strict", false, "Report support for TEPLOY_SSH_STRICT=1")
+	return cmd
 }
 
 func writeVersion(out io.Writer, version string, jsonOutput bool) error {
