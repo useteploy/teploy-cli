@@ -4,8 +4,10 @@ import argparse
 import pathlib
 import re
 import subprocess
+import sys
 
 from distribution import render
+from importlib import import_module
 
 
 def parse_checksums(checksums):
@@ -42,4 +44,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 5 and sys.argv[1].startswith("v"):
+        import_module("render-production-distribution").render_production(*sys.argv[1:])
+    else:
+        main()
