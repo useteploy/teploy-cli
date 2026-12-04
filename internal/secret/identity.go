@@ -232,12 +232,15 @@ done
 for n in age-key age-pq-key; do
   [ -s "$t/$n" ] || continue
   [ -f "$d/$n" ] && [ ! -L "$d/$n" ] || exit 1
-  have=$(grep '^AGE-SECRET-KEY-' "$d/$n" 2>/dev/null || :)
-  want=$(grep '^AGE-SECRET-KEY-' "$t/$n" 2>/dev/null || :)
-  [ -n "$have" ] && [ "$have" = "$want" ] || exit 1
+  have_sec=$(grep '^AGE-SECRET-KEY-' "$d/$n") || exit 1
+  want_sec=$(grep '^AGE-SECRET-KEY-' "$t/$n") || exit 1
+  [ -n "$have_sec" ] && [ "$have_sec" = "$want_sec" ] || exit 1
+  have_pub=$(age-keygen -y "$d/$n") || exit 1
+  want_pub=$(age-keygen -y "$t/$n") || exit 1
+  [ -n "$have_pub" ] && [ "$have_pub" = "$want_pub" ] || exit 1
 done
 if [ "$mode" = hybrid ]; then
-  [ ! -e "$d/age-write-pq" ] && [ ! -L "$d/age-write-pq" ]
+  [ ! -e "$d/age-write-pq" ] && [ ! -L "$d/age-write-pq" ] || exit 1
   : > "$t/age-write-pq"
   ln -T -- "$t/age-write-pq" "$d/age-write-pq"
 fi`
@@ -247,14 +250,17 @@ fi`
 // leaving hosts with a different identity or an active/unclassifiable
 // legacy entry untouched.
 const resumeBundledKeyScript = `set -eu; umask 077; d=/etc/teploy
-if [ -e /deployments/.age-key ] || [ -L /deployments/.age-key ]; then
-  if [ ! -f /deployments/.age-key ] || [ -L /deployments/.age-key ] || [ ! -r /deployments/.age-key ] || grep -q '^AGE-SECRET-KEY-' /deployments/.age-key 2>/dev/null; then
-    exit 0
-  fi
-fi
 [ -d "$d" ] && [ ! -L "$d" ] && [ -w "$d" ] || exit 0
 exec 9>"$d/.identity.lock"
 flock -x 9
+if [ -e /deployments/.age-key ] || [ -L /deployments/.age-key ]; then
+  if [ ! -f /deployments/.age-key ] || [ -L /deployments/.age-key ] || [ ! -r /deployments/.age-key ]; then
+    exit 0
+  fi
+  rc=0
+  grep -q '^AGE-SECRET-KEY-' /deployments/.age-key 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ] || exit 0
+fi
 t=$(mktemp -d "$d/.age-restore.XXXXXXXX")
 trap 'rm -rf -- "$t"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -278,9 +284,12 @@ for n in age-key age-pq-key; do
   if [ ! -e "$d/$n" ] && [ ! -L "$d/$n" ]; then continue; fi
   [ -f "$d/$n" ] && [ ! -L "$d/$n" ] || exit 0
   [ -s "$t/$n" ] || exit 0
-  have=$(grep '^AGE-SECRET-KEY-' "$d/$n" 2>/dev/null || :)
-  want=$(grep '^AGE-SECRET-KEY-' "$t/$n" 2>/dev/null || :)
-  [ -n "$have" ] && [ "$have" = "$want" ] || exit 0
+  have_sec=$(grep '^AGE-SECRET-KEY-' "$d/$n" 2>/dev/null) || exit 0
+  want_sec=$(grep '^AGE-SECRET-KEY-' "$t/$n" 2>/dev/null) || exit 0
+  have_pub=$(age-keygen -y "$d/$n" 2>/dev/null) || exit 0
+  want_pub=$(age-keygen -y "$t/$n" 2>/dev/null) || exit 0
+  [ -n "$have_sec" ] && [ "$have_sec" = "$want_sec" ] || exit 0
+  [ -n "$have_pub" ] && [ "$have_pub" = "$want_pub" ] || exit 0
   matched=1
 done
 [ "$matched" -eq 1 ] || exit 0
@@ -293,15 +302,18 @@ done
 for n in age-key age-pq-key; do
   [ -s "$t/$n" ] || continue
   [ -f "$d/$n" ] && [ ! -L "$d/$n" ] || exit 1
-  have=$(grep '^AGE-SECRET-KEY-' "$d/$n" 2>/dev/null || :)
-  want=$(grep '^AGE-SECRET-KEY-' "$t/$n" 2>/dev/null || :)
-  [ -n "$have" ] && [ "$have" = "$want" ] || exit 1
+  have_sec=$(grep '^AGE-SECRET-KEY-' "$d/$n") || exit 1
+  want_sec=$(grep '^AGE-SECRET-KEY-' "$t/$n") || exit 1
+  [ -n "$have_sec" ] && [ "$have_sec" = "$want_sec" ] || exit 1
+  have_pub=$(age-keygen -y "$d/$n") || exit 1
+  want_pub=$(age-keygen -y "$t/$n") || exit 1
+  [ -n "$have_pub" ] && [ "$have_pub" = "$want_pub" ] || exit 1
 done
 if [ "$mode" = hybrid ]; then
   if [ -f "$d/age-write-pq" ] && [ ! -L "$d/age-write-pq" ]; then
     exit 0
   fi
-  [ ! -e "$d/age-write-pq" ] && [ ! -L "$d/age-write-pq" ]
+  [ ! -e "$d/age-write-pq" ] && [ ! -L "$d/age-write-pq" ] || exit 1
   : > "$t/age-write-pq"
   ln -T -- "$t/age-write-pq" "$d/age-write-pq"
 fi`
@@ -408,11 +420,28 @@ var migrateScript = identityDirScript +
 	` t=$(mktemp ` + shell(IdentityDir+"/.age-key.XXXXXXXX") + `); trap 'rm -f -- "$t"' EXIT HUP INT TERM; cp -- ` + shell(LegacyIdentityPath) + ` "$t" && chmod 600 "$t"; b=$(age-keygen -y "$t" 2>/dev/null) && [ -n "$b" ] || { printf 'not-an-identity\n'; exit 0; }; a=$(grep 'public key:' ` + shell(LegacyIdentityPath) + ` | awk '{print $NF}' | head -n1); [ -n "$a" ] && [ "$a" = "$b" ] || { printf 'key-mismatch\n'; exit 0; }; c=$(find ` + shell(deploymentsDir) + ` -maxdepth 3 -type f -name '*.age' 2>/dev/null | head -n1); [ -z "$c" ] || age -d -i "$t" -- "$c" >/dev/null 2>&1 || { printf 'decrypt-failed\n'; exit 0; }; ln -T -- "$t" ` + shell(IdentityPath) + ` 2>/dev/null || { printf 'different-keys\n'; exit 0; }; rm -f -- "$t"; trap - EXIT HUP INT TERM; printf 'migrated\n'`
 
 // writeMarkerScript replaces the legacy key file with the public-key
-// marker. %s is the (possibly empty) sudo prefix. The public key is
-// derived directly from the verified independent identity at
-// /etc/teploy/age-key; the marker is world readable because it holds
-// public information only.
-var writeMarkerScript = `set -eu; [ -f ` + shell(IdentityPath) + ` ] && [ ! -L ` + shell(IdentityPath) + ` ]; [ ! ` + shell(IdentityPath) + ` -ef ` + shell(LegacyIdentityPath) + ` ]; p=$(age-keygen -y ` + shell(IdentityPath) + `) && [ -n "$p" ] && [ "$(printf '%%s\n' "$p" | wc -l)" -eq 1 ]; %schown $(id -u):$(id -g) ` + shell(LegacyIdentityPath) + ` 2>/dev/null || true; t=$(mktemp ` + shell(deploymentsDir+"/.age-key.XXXXXXXX") + `) || exit 1; trap 'rm -f -- "$t"' EXIT HUP INT TERM; { printf '%%s\n' '` + markerNote + `'; printf '# public key: %%s\n' "$p"; } > "$t" && chmod 644 "$t" && mv -fT -- "$t" ` + shell(LegacyIdentityPath)
+// marker. %s is the (possibly empty) sudo prefix. Under the identity
+// lock, it re-verifies that both files are independent regular files
+// whose complete age-keygen -y derivations match, and writes the marker
+// from that verified recipient.
+var writeMarkerScript = `set -eu; umask 077
+[ -d ` + shell(IdentityDir) + ` ] && [ ! -L ` + shell(IdentityDir) + ` ] || exit 1
+exec 9>` + shell(IdentityDir+"/.identity.lock") + `
+flock -x 9
+[ -f ` + shell(IdentityPath) + ` ] && [ ! -L ` + shell(IdentityPath) + ` ] || exit 1
+[ -f ` + shell(LegacyIdentityPath) + ` ] && [ ! -L ` + shell(LegacyIdentityPath) + ` ] || exit 1
+[ ! ` + shell(IdentityPath) + ` -ef ` + shell(LegacyIdentityPath) + ` ] || exit 1
+p=$(age-keygen -y ` + shell(IdentityPath) + `) || exit 1
+[ -n "$p" ] || exit 1
+[ "$(printf '%%s\n' "$p" | wc -l)" -eq 1 ] || exit 1
+q=$(age-keygen -y ` + shell(LegacyIdentityPath) + `) || exit 1
+[ "$p" = "$q" ] || exit 1
+%schown $(id -u):$(id -g) ` + shell(LegacyIdentityPath) + ` 2>/dev/null || true
+t=$(mktemp ` + shell(deploymentsDir+"/.age-key.XXXXXXXX") + `) || exit 1
+trap 'rm -f -- "$t"' EXIT HUP INT TERM
+{ printf '%%s\n' '` + markerNote + `'; printf '# public key: %%s\n' "$p"; } > "$t"
+chmod 644 "$t"
+mv -fT -- "$t" ` + shell(LegacyIdentityPath)
 
 // writeMarker replaces the legacy key file with the public-key marker.
 // The public key is read from the live identity; the marker is world
