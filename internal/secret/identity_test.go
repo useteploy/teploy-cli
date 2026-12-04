@@ -490,6 +490,27 @@ func TestResumeBundledKeyScript(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(s3.newDir, "age-write-pq")); !os.IsNotExist(err) {
 		t.Fatal("unclassifiable legacy entry must veto resume of age-write-pq")
 	}
+
+	// A pre-existing key with the expected secret line plus malformed trailing content
+	// must fail full age-keygen -y validation and never activate hybrid writes.
+	s4 := newShellSandbox(t)
+	if err := os.MkdirAll(s4.newDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	malformed := append(append([]byte{}, classicalBytes...), []byte("GARBAGE-LINE\n")...)
+	if err := os.WriteFile(filepath.Join(s4.newDir, "age-key"), malformed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scriptMalformed := fmt.Sprintf(s4.rewrite(resumeBundledKeyScript), quote(bundle), "hybrid")
+	if out, err := exec.Command("/bin/sh", "-c", scriptMalformed).CombinedOutput(); err != nil {
+		t.Fatalf("resume with malformed on-disk key: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(s4.newDir, "age-pq-key")); !os.IsNotExist(err) {
+		t.Fatal("malformed on-disk key must not permit resume of age-pq-key")
+	}
+	if _, err := os.Stat(filepath.Join(s4.newDir, "age-write-pq")); !os.IsNotExist(err) {
+		t.Fatal("malformed on-disk key must not activate age-write-pq")
+	}
 }
 
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
@@ -500,7 +521,7 @@ func TestMigrateIdentityRendersPrivilegePrefixes(t *testing.T) {
 			mock := ssh.NewMockExecutor("host",
 				ssh.MockCommand{Match: locateIdentityScript, Output: identityLegacy},
 				ssh.MockCommand{Match: "set -e; umask 077; ", Output: "migrated"},
-				ssh.MockCommand{Match: "set -eu; [ -f '/etc/teploy/age-key' ]", Output: ""},
+				ssh.MockCommand{Match: "set -eu; umask 077\n[ -d '/etc/teploy' ]", Output: ""},
 			)
 			if _, err := MigrateIdentity(context.Background(), mock, os.Stderr, sudo); err != nil {
 				t.Fatal(err)
