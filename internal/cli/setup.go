@@ -609,7 +609,7 @@ func setupStages() []setupStage {
 		},
 		{
 			name:    "rsync",
-			affects: "rsync package (apt, if missing) — required by type:static deploys",
+			affects: "rsync package v1.4.0 (verified release) — required by type:static deploys",
 			run: func(ctx context.Context, exec ssh.Executor, w io.Writer, env *setupEnv) error {
 				// 2. Check/install rsync — required by type:static deploys (internal/deploy
 				// static.go shells out to it directly). Not preinstalled on minimal
@@ -697,7 +697,7 @@ func setupStages() []setupStage {
 		},
 		{
 			name:    "backup tools",
-			affects: "aws CLI (apt, else AWS's own bundle) and age (apt, if missing) — the backup transport and payload encryption; a failure here warns, since nothing but backups needs them",
+			affects: "aws CLI (apt, else AWS's own bundle) and age v1.4.0 (verified release) — the backup transport and payload encryption; a failure here warns, since nothing but backups needs them",
 			run: func(ctx context.Context, exec ssh.Executor, w io.Writer, env *setupEnv) error {
 				fmt.Fprintln(w, "Checking aws CLI and age...")
 				out, err := exec.Run(ctx, "command -v aws >/dev/null && aws --version 2>&1")

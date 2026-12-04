@@ -124,14 +124,14 @@ func newConfigSourceKeyCmd(flags *Flags) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if err := secret.NewManager(t.exec).EnsureAge(ctx); err != nil {
+				if err := secret.RequireAge(ctx, t.exec); err != nil {
 					return err
 				}
 				if info, err = gitsource.SetToken(ctx, t.exec, t.app, username, token); err != nil {
 					return err
 				}
 			} else {
-				if err := secret.NewManager(t.exec).EnsureAge(ctx); err != nil {
+				if err := secret.RequireAge(ctx, t.exec); err != nil {
 					return err
 				}
 				if info, err = gitsource.GenerateKey(ctx, t.exec, t.app, rotate); err != nil {

@@ -31,24 +31,9 @@ import (
 // backup.BackupDeadline inside it. A holder older than this plus an hour is stuck.
 const fleetRunDeadline = backup.MaxDeadline
 
-// serverToolPaths are directories cron's minimal PATH leaves out, where aws
-// (the AWS installer's symlink) and age may live.
-var serverToolPaths = []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/snap/bin"}
-
-// ensureServerPath completes cron's PATH: the job finding no aws would fail every
-// night with a misleading message, on a server where the command works by hand.
+// Use the same system tool search order as hybrid policy validation.
 func ensureServerPath() {
-	have := map[string]bool{}
-	cur := os.Getenv("PATH")
-	for _, d := range filepath.SplitList(cur) {
-		have[d] = true
-	}
-	for _, d := range serverToolPaths {
-		if !have[d] {
-			cur += string(os.PathListSeparator) + d
-		}
-	}
-	os.Setenv("PATH", cur)
+	os.Setenv("PATH", secret.CronPath+":"+os.Getenv("PATH"))
 }
 
 // backupRunEnvelope is `backup run --all --json` (backup-fleet-v1).
@@ -631,15 +616,16 @@ func setBackupPolicyOn(ctx context.Context, cmd *cobra.Command, executor ssh.Exe
 			return err
 		}
 	}
-	if p.Recipient != "" {
-		if err := secret.NewManager(executor).EnsureAge(ctx); err != nil {
-			return err
-		}
-	}
 	bin := ""
 	if p.Interval != "" {
 		if bin, err = ensureFleetBinary(ctx, executor); err != nil {
 			return err
+		}
+		if strings.HasPrefix(p.Recipient, "age1pq1") {
+			help, err := executor.Run(ctx, ssh.ShellQuote(bin)+" backup keygen --help")
+			if err != nil || !strings.Contains(help, "--type") {
+				return fmt.Errorf("the scheduled teploy binary does not support hybrid backup policies; upgrade it with teploy server backup-preflight --upgrade-binary")
+			}
 		}
 	}
 	target, err := backup.ReadTarget(ctx, executor)
@@ -946,7 +932,8 @@ func printBackupStatus(st backup.FleetStatus) {
 // ---- backup keygen ----
 
 func newBackupKeygenCmd(flags *Flags) *cobra.Command {
-	return &cobra.Command{
+	var keyType string
+	cmd := &cobra.Command{
 		Use:   "keygen",
 		Short: "Generate a recovery keypair, printed once and stored nowhere",
 		Long: "Generates the owner recovery key backups are encrypted to. The private key\n" +
@@ -956,22 +943,41 @@ func newBackupKeygenCmd(flags *Flags) *cobra.Command {
 			"works: `teploy backup fetch <key> --identity <file>`.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return writeBackupKeygen(os.Stdout, flags.JSON)
+			return writeBackupKeygenType(os.Stdout, flags.JSON, keyType)
 		},
 	}
+	cmd.Flags().StringVar(&keyType, "type", "classical", "recovery key type: classical (default) or pq")
+	return cmd
 }
 
 func writeBackupKeygen(w io.Writer, jsonOut bool) error {
-	id, err := age.GenerateX25519Identity()
-	if err != nil {
-		return fmt.Errorf("generating a keypair: %w", err)
+	return writeBackupKeygenType(w, jsonOut, "classical")
+}
+
+func writeBackupKeygenType(w io.Writer, jsonOut bool, keyType string) error {
+	var public, private string
+	switch keyType {
+	case "classical":
+		id, err := age.GenerateX25519Identity()
+		if err != nil {
+			return fmt.Errorf("generating a classical keypair: %w", err)
+		}
+		public, private = id.Recipient().String(), id.String()
+	case "pq":
+		id, err := age.GenerateHybridIdentity()
+		if err != nil {
+			return fmt.Errorf("generating a hybrid keypair: %w", err)
+		}
+		public, private = id.Recipient().String(), id.String()
+	default:
+		return fmt.Errorf("key type must be classical or pq")
 	}
 	if jsonOut {
-		return json.NewEncoder(w).Encode(map[string]any{"machine_interface": MachineInterface, "public_key": id.Recipient().String(), "private_key": id.String()})
+		return json.NewEncoder(w).Encode(map[string]any{"machine_interface": MachineInterface, "public_key": public, "private_key": private})
 	}
 	fmt.Fprintln(w, "# Teploy backup recovery key. Shown once; stored nowhere. Keep it offline.")
-	fmt.Fprintf(w, "# public key: %s\n", id.Recipient())
-	fmt.Fprintln(w, id.String())
+	fmt.Fprintf(w, "# public key: %s\n", public)
+	fmt.Fprintln(w, private)
 	return nil
 }
 

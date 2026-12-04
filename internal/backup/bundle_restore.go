@@ -148,7 +148,7 @@ func (c *Client) RestoreBundleIsolated(ctx context.Context, opts BundleRestoreOp
 
 	// ---- Download every artifact named by the manifest (+ secret members).
 	fmt.Fprintf(c.out, "Downloading bundle %s into %s...\n", manifest.ID, staging)
-	if _, err := c.exec.Run(ctx, "mkdir -p "+ssh.ShellQuote(staging+"/volumes")+" "+ssh.ShellQuote(staging+"/accessories")); err != nil {
+	if _, err := c.exec.Run(ctx, "mkdir -p "+ssh.ShellQuote(staging+"/volumes")+" "+ssh.ShellQuote(staging+"/accessories")+" "+ssh.ShellQuote(staging+"/secrets")+" "+ssh.ShellQuote(staging+"/env/credentials")); err != nil {
 		return nil, fmt.Errorf("preparing staging layout: %w", err)
 	}
 	for _, snap := range manifest.Snapshots {
@@ -368,17 +368,16 @@ func (c *Client) decryptProof(ctx context.Context, manifest *BundleManifest, sta
 	if err != nil {
 		return fmt.Errorf("checking surviving target age key: %w", err)
 	}
-	if keyPath == "" {
-		if !manifest.Secrets.AgeKeyIncluded {
-			return fmt.Errorf("target age key missing; restore an encrypted bundle with its age key or supply matching target credentials")
-		}
-		keyPath = staging + "/age-key"
+	ids := ageIdentityArgs
+	if keyPath == "" && manifest.Secrets.AgeKeyIncluded {
+		ids = `$(if [ -r /etc/teploy/age-pq-key ]; then printf '%s' /etc/teploy/age-pq-key; else printf '%s' ` + ssh.ShellQuote(staging+"/age-key") + `; fi)`
+		ids = "-i " + ids
 	}
 	for _, member := range manifest.Secrets.Included {
 		if !strings.HasPrefix(member, "secrets/") || !strings.HasSuffix(member, ".age") {
 			continue
 		}
-		cmd := fmt.Sprintf("age -d -i %s %s >/dev/null 2>&1", ssh.ShellQuote(keyPath), ssh.ShellQuote(staging+"/"+member))
+		cmd := fmt.Sprintf("age -d %s %s >/dev/null 2>&1", ids, ssh.ShellQuote(staging+"/"+member))
 		if _, err := c.exec.Run(ctx, cmd); err != nil {
 			return fmt.Errorf("the age key that will remain live cannot decrypt bundled ciphertext %s; supply secrets encrypted for the target key or restore references only; target key was preserved", member)
 		}
@@ -1090,6 +1089,14 @@ func (c *Client) installBundleState(ctx context.Context, manifest *BundleManifes
 		return err
 	}
 	if manifest.Secrets.Mode == "encrypted" {
+		if manifest.Secrets.AgeKeyIncluded {
+			// Install the bundled age key as the target's own ONLY when the
+			// target has none — never silently replace an existing key.
+			// InstallBundledKey uses the private system directory.
+			if _, err := secret.InstallBundledKey(ctx, c.exec, staging+"/age-key"); err != nil {
+				return err
+			}
+		}
 		for _, inc := range manifest.Secrets.Included {
 			switch {
 			case strings.HasPrefix(inc, "secrets/"):
@@ -1112,15 +1119,7 @@ func (c *Client) installBundleState(ctx context.Context, manifest *BundleManifes
 				}
 			}
 		}
-		if manifest.Secrets.AgeKeyIncluded {
-			// Install the bundled age key as the target's own ONLY when the
-			// target has none — never silently replace an existing key.
-			// secret.InstallBundledKey prefers the D2 location and falls
-			// back to /deployments when /etc is not writable.
-			if _, err := secret.InstallBundledKey(ctx, c.exec, staging+"/age-key"); err != nil {
-				return err
-			}
-		}
+
 	}
 	var restored state.AppState
 	if err := json.Unmarshal(manifest.State, &restored); err != nil {

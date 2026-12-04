@@ -15,7 +15,8 @@ func TestSet(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
 		ssh.MockCommand{Match: "which age", Output: "/usr/bin/age"},
 		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "legacy"},
-		ssh.MockCommand{Match: "grep 'public key:'", Output: "# public key: age1abc123"},
+		ssh.MockCommand{Match: "if [ -e '/etc/teploy/age-write-pq' ]", Output: "classical"},
+		ssh.MockCommand{Match: "age-keygen -y", Output: "age1abc123"},
 		ssh.MockCommand{Match: "mkdir -p", Output: ""},
 		ssh.MockCommand{Match: "umask 077", Output: ""},
 	)
@@ -157,7 +158,8 @@ func TestRotate(t *testing.T) {
 		ssh.MockCommand{Match: "if [ ! -e '/deployments/myapp/secrets/DB_PASS.age' ]", Output: "present"},
 		ssh.MockCommand{Match: "which age", Output: "/usr/bin/age"},
 		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "legacy"},
-		ssh.MockCommand{Match: "grep 'public key:'", Output: "# public key: age1abc123"},
+		ssh.MockCommand{Match: "if [ -e '/etc/teploy/age-write-pq' ]", Output: "classical"},
+		ssh.MockCommand{Match: "age-keygen -y", Output: "age1abc123"},
 		ssh.MockCommand{Match: "mkdir -p", Output: ""},
 		ssh.MockCommand{Match: "umask 077", Output: ""},
 	)
@@ -174,16 +176,15 @@ func TestRotate(t *testing.T) {
 
 func TestEnsureAge_AlreadyInstalled(t *testing.T) {
 	mock := ssh.NewMockExecutor("1.2.3.4",
-		ssh.MockCommand{Match: "which age", Output: "/usr/bin/age"},
+		ssh.MockCommand{Match: `[ "$(age --version)"`},
+		ssh.MockCommand{Match: "(\nset -eu"},
+		ssh.MockCommand{Match: "export PATH="},
 	)
-
-	mgr := NewManager(mock)
-	if err := mgr.EnsureAge(context.Background()); err != nil {
+	if err := NewManager(mock).EnsureAge(context.Background()); err != nil {
 		t.Fatalf("EnsureAge: %v", err)
 	}
-
-	if len(mock.Calls) != 1 {
-		t.Errorf("expected 1 call (which age), got %d", len(mock.Calls))
+	if len(mock.Calls) != 3 {
+		t.Errorf("expected version check and two live probes, got %d calls", len(mock.Calls))
 	}
 }
 

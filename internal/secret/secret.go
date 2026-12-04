@@ -69,7 +69,7 @@ func ValidateKey(key string) error {
 // Secrets are stored at /deployments/<app>/secrets/<KEY>.age.
 // The age identity is generated on first use and lives at
 // /etc/teploy/age-key (see identity.go; the legacy /deployments/.age-key
-// is still read and written under non-root fallback).
+// is still readable on unmigrated hosts).
 type Manager struct {
 	exec ssh.Executor
 }
@@ -77,27 +77,6 @@ type Manager struct {
 // NewManager creates a secret manager backed by the given SSH executor.
 func NewManager(exec ssh.Executor) *Manager {
 	return &Manager{exec: exec}
-}
-
-// EnsureAge checks if age is installed on the server; installs if missing.
-func (m *Manager) EnsureAge(ctx context.Context) error {
-	if _, err := m.exec.Run(ctx, "which age"); err == nil {
-		return nil
-	}
-	// Install age via package manager. Use sudo only if not root.
-	prefix := "sudo "
-	if id, err := m.exec.Run(ctx, "id -u"); err == nil && strings.TrimSpace(id) == "0" {
-		prefix = ""
-	}
-	_, err := m.exec.Run(ctx, fmt.Sprintf("%sDEBIAN_FRONTEND=noninteractive apt-get update -qq && %sDEBIAN_FRONTEND=noninteractive apt-get install -y -qq age 2>/dev/null || %syum install -y age 2>/dev/null", prefix, prefix, prefix))
-	if err != nil {
-		return fmt.Errorf("installing age: %w", err)
-	}
-	// Verify install succeeded.
-	if _, err := m.exec.Run(ctx, "which age"); err != nil {
-		return fmt.Errorf("age installation failed — install manually: apt install age")
-	}
-	return nil
 }
 
 // remoteFileExists confirms a path's existence WITHOUT folding transport
@@ -118,27 +97,29 @@ func remoteFileExists(ctx context.Context, exec ssh.Executor, path string) (bool
 	return false, fmt.Errorf("checking %s: unrecognized output framing", path)
 }
 
-// ensureKey returns the path of the server's age identity, generating
-// one on first use (see identity.go for where it lives and why).
-func (m *Manager) ensureKey(ctx context.Context) (string, error) {
-	return ensureIdentity(ctx, m.exec)
-}
-
-// recipient extracts the public key (recipient) from the age key file.
+// recipient resolves the explicitly selected write key, creating a classical
+// key for new, unactivated hosts.
 func (m *Manager) recipient(ctx context.Context) (string, error) {
+	out, err := m.exec.Run(ctx, "if [ -e "+shell(ActivePQPath)+" ]; then age-keygen -y "+shell(PQIdentityPath)+"; else printf 'classical\n'; fi")
+	if err != nil {
+		return "", fmt.Errorf("checking active age write identity: %w", err)
+	}
+	r := strings.TrimSpace(out)
+	if strings.HasPrefix(r, "age1pq1") {
+		return r, nil
+	}
+	if r != "classical" {
+		return "", fmt.Errorf("active hybrid age identity did not return a hybrid recipient")
+	}
 	path, err := ensureIdentity(ctx, m.exec)
 	if err != nil {
 		return "", err
 	}
-	out, err := m.exec.Run(ctx, fmt.Sprintf("grep 'public key:' %s | awk '{print $NF}'", ssh.ShellQuote(path)))
+	out, err = m.exec.Run(ctx, "age-keygen -y "+shell(path))
 	if err != nil {
 		return "", fmt.Errorf("reading age public key: %w", err)
 	}
-	r := strings.TrimSpace(out)
-	if r == "" {
-		return "", fmt.Errorf("age public key is empty")
-	}
-	return r, nil
+	return strings.TrimSpace(out), nil
 }
 
 func secretDir(app string) string {
@@ -161,13 +142,9 @@ func (m *Manager) Set(ctx context.Context, app, key, value string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	if err := m.EnsureAge(ctx); err != nil {
+	if err := RequireAge(ctx, m.exec); err != nil {
 		return err
 	}
-	if _, err := m.ensureKey(ctx); err != nil {
-		return err
-	}
-
 	recipient, err := m.recipient(ctx)
 	if err != nil {
 		return err
@@ -183,10 +160,25 @@ func (m *Manager) Set(ctx context.Context, app, key, value string) error {
 	// temporary file; only after a successful encryption is it renamed over
 	// the destination.
 	script := fmt.Sprintf(
-		`umask 077 && tmp=$(mktemp %s) && trap 'rm -f -- "$tmp"' EXIT HUP INT TERM && age -r %s -o "$tmp" && chmod 0600 "$tmp" && mv -fT -- "$tmp" %s && trap - EXIT HUP INT TERM`,
-		ssh.ShellQuote(dir+"/.teploy-secret.XXXXXXXX"),
-		ssh.ShellQuote(recipient),
-		ssh.ShellQuote(path),
+		`umask 077; set -eu
+exec 9>%s
+flock -x 9
+r=%s
+if [ -e `+shell(ActivePQPath)+` ]; then
+  r=$(age-keygen -y `+shell(PQIdentityPath)+`)
+  case "$r" in age1pq1*) ;; *) exit 1;; esac
+fi
+tmp=$(mktemp %s)
+trap 'rm -f -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+age -r "$r" -o "$tmp"
+age -d %s "$tmp" >/dev/null
+mv -fT -- "$tmp" %s`,
+		shell(path+".lock"),
+		shell(recipient),
+		shell(dir+"/.teploy-secret.XXXXXXXX"),
+		ReadIdentityArgs,
+		shell(path),
 	)
 	if err := m.exec.RunInput(ctx, script, strings.NewReader(value)); err != nil {
 		return fmt.Errorf("encrypting secret %s: %w", key, err)
@@ -217,11 +209,7 @@ func (m *Manager) Get(ctx context.Context, app, key string) (string, error) {
 	// old single-buffer form let any age warning on stderr contaminate the
 	// secret value itself (TCL-29); diagnostics surface only in the error.
 	var out, diag bytes.Buffer
-	keyPath, kerr := ensureIdentity(ctx, m.exec)
-	if kerr != nil {
-		return "", kerr
-	}
-	cmd := fmt.Sprintf("age -d -i %s %s", ssh.ShellQuote(keyPath), ssh.ShellQuote(path))
+	cmd := fmt.Sprintf("age -d %s %s", ReadIdentityArgs, ssh.ShellQuote(path))
 	if err := m.exec.RunStream(ctx, cmd, &out, &diag); err != nil {
 		return "", fmt.Errorf("decrypting secret %s: %w%s", key, err, diagSuffix(diag.String()))
 	}

@@ -100,6 +100,7 @@
       "properties": {
         "state": {"enum": ["ok", "missing", "outdated", "unknown"], "description": "outdated: aws below the minimum version"},
         "version": {"type": "string"},
+        "hybrid": {"type": "boolean", "description": "age only. Whether the host tool pair completed a live hybrid keygen, encryption, and decryption probe on the cron PATH. Omitted when unknown."},
         "detail": {"type": "string"}
       }
     }

@@ -14,9 +14,11 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/useteploy/teploy/internal/config"
 	"github.com/useteploy/teploy/internal/confighome"
+	"github.com/useteploy/teploy/internal/gitsource"
 	"github.com/useteploy/teploy/internal/openbao"
 	"github.com/useteploy/teploy/internal/secret"
 	"github.com/useteploy/teploy/internal/ssh"
+	"github.com/useteploy/teploy/internal/state"
 )
 
 // Secret providers. "local" is the built-in age-encrypted store; "openbao" is
@@ -50,6 +52,32 @@ Teploy config when it has one).`,
 	cmd.AddCommand(newSecretListCmd(flags, &provider, &appName))
 	cmd.AddCommand(newSecretRmCmd(flags, &provider, &appName))
 	cmd.AddCommand(newSecretRotateCmd(flags, &appName))
+	cmd.AddCommand(&cobra.Command{
+		Use:   "rekey-pq",
+		Short: "Select hybrid writes on the host and re-encrypt this app's secrets and Git credentials",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			app, exec, err := openSecretTarget(ctx, flags, "", appName)
+			if err != nil {
+				return err
+			}
+			defer exec.Close()
+			lock, err := state.AcquireLockFenced(ctx, exec, app.App)
+			if err != nil {
+				return err
+			}
+			defer state.ReleaseLockFenced(exec, lock, app.App)
+			lock.StartRenewal(exec)
+			if err := secret.ActivateHybridWrites(ctx, exec); err != nil {
+				return err
+			}
+			if err := secret.NewManager(exec).Rekey(ctx, app.App); err != nil {
+				return err
+			}
+			return gitsource.Rekey(ctx, exec, app.App)
+		},
+	})
 	// Managed-provider (OpenBao) operations live under `secret` too.
 	addOpenbaoSecretCommands(cmd, flags, &provider)
 	return cmd

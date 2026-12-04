@@ -109,7 +109,7 @@ type SecretsRecord struct {
 	Mode string   `json:"mode"` // "references" | "encrypted"
 	Keys []string `json:"keys,omitempty"`
 	// AgeKeyIncluded reports whether the bundle carries the originating
-	// host's /deployments/.age-key. Without it, encrypted secrets material
+	// host's age identities. Without it, encrypted secrets material
 	// can only be decrypted with the ORIGINAL host's age key — Recovery
 	// states that requirement in operator language.
 	AgeKeyIncluded bool `json:"age_key_included"`
@@ -428,7 +428,7 @@ type BundleOptions struct {
 	// IncludeSecrets opts IN encrypted secret material (age ciphertexts,
 	// the resolved app .env, accessory credential files). Never default.
 	IncludeSecrets bool
-	// IncludeAgeKey also carries /deployments/.age-key so a fresh host can
+	// IncludeAgeKey also carries the server age identities so a fresh host can
 	// decrypt the ciphertexts. Even more sensitive; never default.
 	IncludeAgeKey bool
 	// OwnerRecipient is the recovery key an included age key is wrapped to.
@@ -498,6 +498,15 @@ func guessVolumeEngine(containerPath string) string {
 func (c *Client) CreateBundle(ctx context.Context, opts BundleOptions, store BundleStore) (result *BundleManifest, retErr error) {
 	if !safeName.MatchString(opts.App) {
 		return nil, fmt.Errorf("invalid app name %q", opts.App)
+	}
+	if s3, ok := store.(S3BundleStore); ok && isHybridRecipient(s3.S3.OwnerRecipient) {
+		if err := c.prepareEncryption(ctx, s3.S3); err != nil {
+			return nil, err
+		}
+	} else if isHybridRecipient(opts.OwnerRecipient) {
+		if err := secret.ProbeHybrid(ctx, c.exec); err != nil {
+			return nil, err
+		}
 	}
 	now := time.Now
 	if opts.Now != nil {
@@ -660,16 +669,23 @@ func (c *Client) CreateBundle(ctx context.Context, opts BundleOptions, store Bun
 			cleanup()
 			return nil, err
 		}
-		if keyPath == "" {
-			cleanup()
-			return nil, fmt.Errorf("--include-age-key: no age identity on the target (expected %s or %s)", secret.IdentityPath, secret.LegacyIdentityPath)
-		}
-		// Straight from the identity file to ciphertext: no plaintext copy of the
-		// key ever sits in the bundle workspace.
+		// Stream all keys that may be needed for mixed-generation app data.
+		// The private keys never become plaintext files in the workspace.
 		wrapped := ws + "/age-key" + ageSuffix
-		if _, err := c.exec.Run(ctx, "umask 077; age -r "+ssh.ShellQuote(opts.OwnerRecipient)+" -o "+ssh.ShellQuote(wrapped)+" "+ssh.ShellQuote(keyPath)); err != nil {
+		cmd := `set -euo pipefail; umask 077; set --`
+		if keyPath != "" {
+			cmd += " " + ssh.ShellQuote(keyPath)
+		}
+		cmd += `; if [ -e /etc/teploy/age-pq-key ]; then
+  [ -r /etc/teploy/age-pq-key ]
+  set -- "$@" /etc/teploy/age-pq-key
+fi
+[ "$#" -gt 0 ]
+for p do [ -s "$p" ]; done
+cat "$@" | age -r ` + ssh.ShellQuote(opts.OwnerRecipient) + " -o " + ssh.ShellQuote(wrapped)
+		if _, err := c.exec.Run(ctx, "bash -c "+ssh.ShellQuote(cmd)); err != nil {
 			cleanup()
-			return nil, fmt.Errorf("wrapping the age key to the recovery key: %w", err)
+			return nil, fmt.Errorf("wrapping the age keys to the recovery key: %w", err)
 		}
 		m.Secrets.AgeKeyIncluded = true
 		m.Secrets.AgeKeyWrapped = true

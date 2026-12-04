@@ -7,8 +7,7 @@ package secret
 // /etc/teploy/age-key (directory 0700, key 0600). Every reader and writer
 // of the identity resolves the location through this file: new path
 // first, legacy path second, so an install can migrate with no
-// coordinated outage and a non-root deploy user that cannot write /etc
-// keeps working on the legacy path.
+// coordinated outage.
 
 import (
 	"context"
@@ -25,8 +24,7 @@ const (
 	// IdentityPath is the age identity's home (D2).
 	IdentityPath = IdentityDir + "/age-key"
 	// LegacyIdentityPath is the pre-D2 location, still read as a fallback
-	// and still written when /etc/teploy cannot be created (non-root
-	// deploy users on unmigrated setups).
+	// on unmigrated setups.
 	LegacyIdentityPath = deploymentsDir + "/.age-key"
 )
 
@@ -43,7 +41,7 @@ const (
 // a public-key marker (see MigrateIdentity), which must read as "moved"
 // so a user who cannot traverse IdentityDir gets an explicit error
 // instead of a silent attempt to generate a brand-new key.
-var locateIdentityScript = `if [ -r ` + shell(IdentityPath) + ` ]; then printf 'new\n'; elif grep -q '^AGE-SECRET-KEY-' ` + shell(LegacyIdentityPath) + ` 2>/dev/null; then printf 'legacy\n'; elif [ -e ` + shell(LegacyIdentityPath) + ` ]; then printf 'moved\n'; else printf 'absent\n'; fi`
+var locateIdentityScript = `if [ -r ` + shell(IdentityPath) + ` ]; then printf 'new\n'; elif [ ! -e ` + shell(IdentityPath) + ` ] && grep -q '^AGE-SECRET-KEY-' ` + shell(LegacyIdentityPath) + ` 2>/dev/null; then printf 'legacy\n'; elif [ -e ` + shell(IdentityPath) + ` ] || [ -e ` + shell(LegacyIdentityPath) + ` ]; then printf 'moved\n'; else printf 'absent\n'; fi`
 
 // markerNote is the body (besides the public key) MigrateIdentity leaves
 // at the legacy path.
@@ -102,10 +100,28 @@ func identityUnavailableError() error {
 	return fmt.Errorf("the age identity has moved to %s, which this user cannot read — have an administrator run `teploy setup` on the server (or make %s readable by the deploy user)", IdentityPath, IdentityDir)
 }
 
-// generateIdentityScript creates a fresh identity when none exists,
-// preferring /etc/teploy and falling back to the legacy path when /etc is
-// not writable (non-root first runs). Prints the path it chose.
-var generateIdentityScript = `umask 077; p=''; if mkdir -p ` + shell(IdentityDir) + ` 2>/dev/null && chmod 700 ` + shell(IdentityDir) + ` 2>/dev/null && age-keygen -o ` + shell(IdentityPath) + ` 2>/dev/null && chmod 600 ` + shell(IdentityPath) + `; then p='` + IdentityPath + `'; elif mkdir -p ` + shell(deploymentsDir) + ` 2>/dev/null && age-keygen -o ` + shell(LegacyIdentityPath) + ` 2>/dev/null && chmod 600 ` + shell(LegacyIdentityPath) + `; then p='` + LegacyIdentityPath + `'; fi; [ -n "$p" ] && printf '%s\n' "$p"`
+// generateIdentityScript publishes a classical key with create-only semantics.
+const generateIdentityScript = `set -eu; umask 077; d=/etc/teploy; p="$d/age-key"
+mkdir -p "$d"; chmod 700 "$d"
+t=$(mktemp "$d/.age-key.XXXXXXXX")
+trap 'rm -f -- "$t"' EXIT
+trap 'exit 1' HUP INT TERM
+case "$(age-keygen -help 2>&1 || true)" in
+  *-pq=false*) age-keygen -pq=false > "$t" 2>/dev/null;;
+  *) age-keygen > "$t" 2>/dev/null;;
+esac
+grep -q '^AGE-SECRET-KEY-1' "$t"
+ln "$t" "$p" || { [ -r "$p" ] && grep -q '^AGE-SECRET-KEY-1' "$p"; }
+printf '%s\n' "$p"`
+
+// CreateClassicalIdentity creates the classical key with create-only publication.
+func CreateClassicalIdentity(ctx context.Context, exec ssh.Executor) (string, error) {
+	out, err := exec.Run(ctx, generateIdentityScript)
+	if err != nil || strings.TrimSpace(out) != IdentityPath {
+		return "", fmt.Errorf("could not create a classical age identity in %s", IdentityDir)
+	}
+	return IdentityPath, nil
+}
 
 // ensureIdentity returns the path of an existing identity, generating one
 // when none exists anywhere.
@@ -122,20 +138,12 @@ func ensureIdentity(ctx context.Context, exec ssh.Executor) (string, error) {
 	case identityMoved:
 		return "", identityUnavailableError()
 	}
-	out, err := exec.Run(ctx, generateIdentityScript)
-	if err != nil {
-		return "", fmt.Errorf("generating age key: %w", err)
-	}
-	switch p := strings.TrimSpace(out); p {
-	case IdentityPath, LegacyIdentityPath:
-		return p, nil
-	}
-	return "", fmt.Errorf("generating age key: no identity was created (is age-keygen installed?)")
+	return CreateClassicalIdentity(ctx, exec)
 }
 
 // anyIdentity reports whether an identity file exists at either location,
 // readable or not — the "never replace an existing key" check.
-var anyIdentityScript = `[ -e ` + shell(IdentityPath) + ` ] || [ -e ` + shell(LegacyIdentityPath) + ` ]`
+var anyIdentityScript = `[ -e ` + shell(IdentityPath) + ` ] || [ -e ` + shell(LegacyIdentityPath) + ` ] || [ -e ` + shell(PQIdentityPath) + ` ]`
 
 func anyIdentity(ctx context.Context, exec ssh.Executor) (bool, error) {
 	out, err := exec.Run(ctx, anyIdentityScript+` && printf 'yes\n' || printf 'no\n'`)
@@ -164,7 +172,7 @@ func InstallBundledKey(ctx context.Context, exec ssh.Executor, src string) (stri
 	if exists {
 		return "", nil
 	}
-	cmd := fmt.Sprintf(installBundledKeyScript, shell(src))
+	cmd := fmt.Sprintf(installBundledKeyScript, shell(src), shell(src))
 	out, err := exec.Run(ctx, cmd)
 	if err != nil {
 		return "", fmt.Errorf("installing the bundled age key: %w", err)
@@ -172,13 +180,32 @@ func InstallBundledKey(ctx context.Context, exec ssh.Executor, src string) (stri
 	return strings.TrimSpace(out), nil
 }
 
-// installBundledKeyScript installs a key file as the target's own
-// identity, preferring /etc/teploy and falling back to /deployments
-// when that directory cannot be made writable. ln (create-only) against
-// the final path makes an existing key a FAILURE, never a replacement —
-// the retry below only covers the directory choice, and only before
-// anything was created.
-var installBundledKeyScript = `umask 077; d='` + IdentityDir + `'; if ! mkdir -p "$d" 2>/dev/null || ! chmod 700 "$d" 2>/dev/null; then d='` + deploymentsDir + `'; fi; mkdir -p "$d" || exit 1; t=$(mktemp "$d/.age-key.XXXXXXXX") || exit 1; trap 'rm -f -- "$t"' EXIT HUP INT TERM; cp -- %s "$t" && chmod 600 "$t" && ln "$t" "$d/age-key" || exit 1; printf '%%s\n' "$d/age-key"`
+// The member can contain a classical key, a hybrid key, or one of each.
+// Derive recipients before publishing either split file.
+const installBundledKeyScript = `set -eu; umask 077; d=/etc/teploy
+mkdir -p "$d"; chmod 700 "$d"
+t=$(mktemp -d "$d/.age-restore.XXXXXXXX")
+trap 'rm -rf -- "$t"' EXIT
+trap 'exit 1' HUP INT TERM
+age-keygen -y %s > "$t/recipients"
+for n in age-key age-pq-key; do
+  case "$n" in age-key) pattern=AGE-SECRET-KEY-1;; *) pattern=AGE-SECRET-KEY-PQ-1;; esac
+  grep "^$pattern" %s > "$t/raw" || :
+  [ -s "$t/raw" ] || continue
+  [ "$(wc -l < "$t/raw")" -eq 1 ] || { echo "bundle carries duplicate identity types" >&2; exit 1; }
+  r=$(age-keygen -y "$t/raw")
+  printf '# public key: %%s\n' "$r" > "$t/$n"
+  cat "$t/raw" >> "$t/$n"
+done
+for n in age-key age-pq-key; do
+  [ -s "$t/$n" ] || continue
+  [ ! -e "$d/$n" ] || exit 1
+done
+for n in age-key age-pq-key; do
+  [ -s "$t/$n" ] || continue
+  ln "$t/$n" "$d/$n"
+  printf '%%s\n' "$d/$n"
+done`
 
 // MigrateIdentity moves a legacy identity to /etc/teploy/age-key (D2).
 // sudo prefixes privileged commands for non-root setup runs. The move is

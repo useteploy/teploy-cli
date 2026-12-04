@@ -18,11 +18,6 @@ package gitsource
 // Secrets never appear in argv: tokens arrive on stdin, the deploy key is
 // decrypted into a 0600 file under a private tmpfs directory for exactly
 // one git invocation, and GIT_SSH_COMMAND / GIT_ASKPASS point at files.
-// The age identity is tried at /etc/teploy/age-key then
-// /deployments/.age-key (W2 moves it; both are accepted), and a missing
-// identity is created at the historical /deployments/.age-key path — the
-// same place the secret store creates it.
-//
 // The script deliberately avoids backslash escapes so it can live in a Go
 // raw string: newlines are chr(10), stderr goes through print().
 //
@@ -34,7 +29,11 @@ import fcntl, json, os, pwd, shutil, subprocess, sys, tempfile, time
 CRED_ROOT = os.environ.get("TEPLOY_GIT_CRED_ROOT_TEST")
 CONFIG_ROOT = os.environ.get("TEPLOY_CONFIG_ROOT_TEST") or "/deployments/.teploy"
 DEPLOYMENTS = os.environ.get("TEPLOY_DEPLOYMENTS_TEST") or "/deployments"
-IDENTITIES = [p for p in os.environ.get("TEPLOY_AGE_IDENTITIES", "/etc/teploy/age-key:/deployments/.age-key").split(":") if p]
+CLASSICAL = "/etc/teploy/age-key"
+HYBRID = "/etc/teploy/age-pq-key"
+LEGACY = "/deployments/.age-key"
+IDENTITIES = os.environ.get("TEPLOY_AGE_IDENTITIES")
+
 NL = chr(10)
 
 def fail(msg, code=1):
@@ -87,45 +86,66 @@ def write_meta(app, meta):
     os.chmod(tmp, 0o600)
     os.rename(tmp, meta_path(app))
 
-def ensure_identity():
-    have = [p for p in IDENTITIES if os.path.exists(p)]
-    if have:
-        return have
-    target = "/deployments/.age-key"
-    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
-    r = subprocess.run(["age-keygen", "-o", target], capture_output=True)
-    if r.returncode != 0:
-        fail("no age identity and age-keygen failed: " + r.stderr.decode(errors="replace"))
-    os.chmod(target, 0o600)
-    return [target]
+def read_identities():
+    if IDENTITIES is not None:
+        return [p for p in IDENTITIES.split(":") if os.path.isfile(p)]
+    paths = [p for p in (HYBRID, CLASSICAL) if os.path.exists(p)]
+    if CLASSICAL not in paths and os.path.exists(LEGACY):
+        with open(LEGACY, "rb") as f:
+            if any(line.startswith(b"AGE-SECRET-KEY-1") for line in f):
+                paths.append(LEGACY)
+    return paths
 
-def recipient():
-    for p in ensure_identity():
-        r = subprocess.run(["grep", "public key:", p], capture_output=True)
-        out = r.stdout.decode().strip()
-        if out:
-            return out.split()[-1]
-    fail("age identity carries no public key")
+def write_identity():
+    paths = read_identities()
+    if IDENTITIES is not None and paths:
+        return paths[0]
+    if os.path.exists("/etc/teploy/age-write-pq"):
+        return HYBRID
+    for path in (CLASSICAL, LEGACY):
+        if path in paths:
+            return path
+    os.makedirs("/etc/teploy", mode=0o700, exist_ok=True)
+    os.chmod("/etc/teploy", 0o700)
+    help_text = subprocess.run(["age-keygen", "-help"], capture_output=True)
+    args = ["age-keygen"]
+    if b"-pq=false" in help_text.stderr + help_text.stdout:
+        args.append("-pq=false")
+    with tempfile.NamedTemporaryFile(dir="/etc/teploy") as f:
+        key = subprocess.run(args, capture_output=True)
+        if key.returncode != 0 or b"AGE-SECRET-KEY-1" not in key.stdout:
+            fail("could not generate a classical age key")
+        f.write(key.stdout)
+        f.flush()
+        try:
+            os.link(f.name, CLASSICAL)
+        except FileExistsError:
+            pass
+    return CLASSICAL
 
-def encrypt_to(data_bytes, dest):
+def encrypt_to(data_bytes, dest, identity=None):
     os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
-    r = run(["age", "-r", recipient()], data=data_bytes, check=False)
-    if r.returncode != 0:
-        fail("encrypting: " + r.stderr.decode(errors="replace"))
-    tmp = dest + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(r.stdout)
-    os.chmod(tmp, 0o600)
-    os.rename(tmp, dest)
+    identity = identity or write_identity()
+    recipient = run(["age-keygen", "-y", identity]).stdout.decode().strip()
+    encrypted = run(["age", "-r", recipient], data=data_bytes).stdout
+    if run(["age", "-d", "-i", identity], data=encrypted).stdout != data_bytes:
+        fail("new Git credential ciphertext did not verify")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(encrypted)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 def decrypt(path):
     args = ["age", "-d"]
-    for p in ensure_identity():
+    for p in read_identities():
         args += ["-i", p]
-    r = run(args + [path], check=False)
-    if r.returncode != 0:
-        fail("decrypting " + os.path.basename(path) + ": " + r.stderr.decode(errors="replace"))
-    return r.stdout
+    if len(args) == 2:
+        fail("no readable age identities")
+    return run(args + [path]).stdout
 
 def fingerprint(pub):
     r = subprocess.run(["ssh-keygen", "-lf", "-"], input=pub.encode(), capture_output=True)
@@ -240,6 +260,21 @@ def host_fingerprints(lines):
     return entries
 
 cmd, app = sys.argv[1], sys.argv[2]
+
+if cmd in ("keygen", "token", "rekey"):
+    d = cred_dir(app)
+    if cmd == "rekey" and not os.path.isdir(d):
+        sys.exit(0)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    credential_lock = os.open(os.path.join(d, ".credential.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(credential_lock, fcntl.LOCK_EX)
+
+if cmd == "rekey":
+    for name in ("key.age", "token.age"):
+        path = os.path.join(d, name)
+        if os.path.exists(path):
+            encrypt_to(decrypt(path), path, HYBRID)
+    sys.exit(0)
 
 if cmd == "keygen":
     rotate = len(sys.argv) > 3 and sys.argv[3] == "rotate"

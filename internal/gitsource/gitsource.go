@@ -79,6 +79,15 @@ func SetToken(ctx context.Context, exec ssh.Executor, app, username string, toke
 	return out, nil
 }
 
+// Rekey encrypts the app's stored Git credentials to the server hybrid key.
+func Rekey(ctx context.Context, exec ssh.Executor, app string) error {
+	res := sshRun(ctx, exec, nil, "rekey", app)
+	if res.Failed() {
+		return helperError("re-encrypting Git credentials", res)
+	}
+	return nil
+}
+
 // PinHostKey scans the repository host's SSH keys, verifies an expected
 // fingerprint when given, and stores them as the app's known_hosts.
 func PinHostKey(ctx context.Context, exec ssh.Executor, app, repository, expectedFingerprint string) ([]HostKeyEntry, error) {

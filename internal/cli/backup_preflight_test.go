@@ -208,7 +208,9 @@ func installMock(probeBefore, probeAfter string, extra ...ssh.MockCommand) *ssh.
 	cmds = append(cmds, extra...)
 	cmds = append(cmds,
 		ssh.MockCommand{Match: "id -u", Output: "0\n"},
-		ssh.MockCommand{Match: "which age", Output: "/usr/bin/age\n"},
+		ssh.MockCommand{Match: `[ "$(age --version)"`},
+		ssh.MockCommand{Match: "(\nset -eu"},
+		ssh.MockCommand{Match: "export PATH="},
 		ssh.MockCommand{Match: "sh -c '" + "DEBIAN_FRONTEND", Output: ""},
 		ssh.MockCommand{Match: "sh -c 'set -e", Output: ""},
 		ssh.MockCommand{Match: "for p in /etc/teploy/backup-target.json", Output: "absent\n"},

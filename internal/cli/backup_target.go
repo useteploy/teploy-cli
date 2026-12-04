@@ -413,7 +413,7 @@ func runServerBackupTargetSet(flags *Flags, bucket, region, endpoint, prefix str
 	// Encrypt first (all failure modes leave the old target untouched).
 	credsArmor := ""
 	if accessKey != "" {
-		if err := (secret.NewManager(executor)).EnsureAge(ctx); err != nil {
+		if err := secret.RequireAge(ctx, executor); err != nil {
 			return err
 		}
 		credsArmor, err = backup.EncryptCredentials(ctx, executor, accessKey, secretKey)
