@@ -284,4 +284,29 @@ cp "$OBJECT" "$4"
 			run(t, "! age -d -i "+secret.IdentityPath+" "+q(p)+" >/dev/null 2>&1")
 		}
 	})
+
+	t.Run("StoredCredsPrefix suppresses non-fatal age v1.4.0 classical warning on empty S3 listTree", func(t *testing.T) {
+		targetPath := work + "/classical-target.json"
+		creds := "export AWS_ACCESS_KEY_ID=AKIAEXAMPLE AWS_SECRET_ACCESS_KEY=SECRETEXAMPLE\n"
+		// Encrypt credentials with the classical server identity so age v1.4.0 emits its PQ warning on stderr.
+		run(t, "printf %s "+q(creds)+" | age -a -r \"$(age-keygen -y "+secret.IdentityPath+")\" > "+q(work+"/creds.age"))
+		run(t, `python3 -c 'import json,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({"v":"1","bucket":"b","region":"auto","credentials":pathlib.Path(sys.argv[2]).read_text()}))' `+q(targetPath)+" "+q(work+"/creds.age"))
+		// Stub aws: exits 1 with empty stdout/stderr for empty s3 ls prefix.
+		write(t, work+"/aws", "#!/bin/sh\n[ \"$AWS_ACCESS_KEY_ID\" = AKIAEXAMPLE ] || { echo missing creds >&2; exit 2; }\nexit 1\n", 0700)
+		t.Setenv("PATH", work+":"+os.Getenv("PATH"))
+		s3 := S3Config{Bucket: "b", Region: "auto", StoredTarget: targetPath}
+		keys, err := client.listTree(ctx, s3, "empty-prefix/")
+		if err != nil {
+			t.Fatalf("listTree on empty prefix with classical creds under age %s failed: %v", version, err)
+		}
+		if len(keys) != 0 {
+			t.Fatalf("expected empty keys, got %v", keys)
+		}
+		// Corrupt credentials must still fail closed and surface age's stderr.
+		badPath := work + "/bad-target.json"
+		run(t, `python3 -c 'import json,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({"v":"1","bucket":"b","region":"auto","credentials":"not-an-age-file"}))' `+q(badPath))
+		if _, err := client.listTree(ctx, S3Config{Bucket: "b", Region: "auto", StoredTarget: badPath}, "empty-prefix/"); err == nil {
+			t.Fatal("expected corrupt credentials to fail closed")
+		}
+	})
 }

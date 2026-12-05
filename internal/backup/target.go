@@ -292,10 +292,13 @@ func ensureAgeIdentity(ctx context.Context, exec ssh.Executor) (string, error) {
 // command's own shell and exports it, failing closed when decryption
 // yields nothing (so a broken target never silently falls back to the
 // ambient AWS chain). The identity try-order matches ensureAgeIdentity.
+// age's stderr is buffered and replayed only on decrypt failure so non-fatal
+// age v1.4.0 PQ warnings on classical keys cannot contaminate downstream
+// aws stderr checks (such as listTree's empty-prefix detection).
 func StoredCredsPrefix(jsonPath string) string {
 	id := ageIdentityArgs
 	return fmt.Sprintf(
-		`( c=$(python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1])).get("credentials") or "")' %s | age -d %s) && [ -n "$c" ] && eval "$c" && exec `,
+		`( e=$(mktemp) && trap 'rm -f -- "$e"' EXIT; c=$(python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1])).get("credentials") or "")' %s | age -d %s 2>"$e") || { cat "$e" >&2; exit 1; }; rm -f -- "$e"; trap - EXIT; [ -n "$c" ] && eval "$c" && exec `,
 		ssh.ShellQuote(jsonPath), id,
 	)
 }
