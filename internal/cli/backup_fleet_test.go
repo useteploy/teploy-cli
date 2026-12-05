@@ -346,7 +346,7 @@ func TestRunFleetPartialFailure(t *testing.T) {
 		ssh.MockCommand{Match: "for p in /etc/teploy/backup-target.json", Output: "path /etc/teploy/backup-target.json\n" + `{"v":"1","bucket":"b","region":"r"}`},
 		ssh.MockCommand{Match: "which aws", Output: "/usr/bin/aws\n"},
 		ssh.MockCommand{Match: "for d in", Output: ""},
-		ssh.MockCommand{Match: "( c=$(python3", Output: ""},
+		ssh.MockCommand{Match: "( e=$(mktemp)", Output: ""},
 		ssh.MockCommand{Match: "ids=$(docker ps -aq", Output: line("a-cache", "a", "cache") + "\n" + line("b-cache", "b", "cache") + "\n"},
 		ssh.MockCommand{Match: "crontab -l", Output: ""},
 		ssh.MockCommand{Match: "cat", Output: ""},

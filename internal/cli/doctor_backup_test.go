@@ -22,7 +22,7 @@ func doctorPolicyCommands(policy, target string, tools string, cron, events stri
 		{Match: "crontab -l", Output: cron},
 		{Match: "ids=$(docker ps -aq", Output: ""},
 		{Match: "which aws", Output: "/usr/bin/aws\n"},
-		{Match: "( c=$(python3", Output: ""},
+		{Match: "( e=$(mktemp)", Output: ""},
 		{Match: "aws s3 ls", Output: ""},
 		{Match: "aws s3api get-bucket-lifecycle-configuration", Output: `{"Rules":[{"Status":"Enabled","Filter":{"Prefix":".incoming/"},"Expiration":{"Days":1}}]}`},
 		{Match: "python3 -c", Output: events},
