@@ -357,7 +357,7 @@ func TestFleetStatusCoverage(t *testing.T) {
 		ssh.MockCommand{Match: "crontab -l", Output: "5 * * * * /usr/local/bin/teploy backup run --all # [teploy-backup-all]\n"},
 		ssh.MockCommand{Match: "ids=$(docker ps -aq", Output: inv},
 		ssh.MockCommand{Match: "which aws", Output: "/usr/bin/aws\n"},
-		ssh.MockCommand{Match: "( c=$(python3", Output: "2026-02-01 11:00:00 1000 p/a/accessories/db/20260201-110000.pgdump.age\n"},
+		ssh.MockCommand{Match: "( e=$(mktemp)", Output: "2026-02-01 11:00:00 1000 p/a/accessories/db/20260201-110000.pgdump.age\n"},
 		ssh.MockCommand{Match: "python3 -c", Output: evA + "\n" + evAd + "\n"},
 		ssh.MockCommand{Match: "for d in /deployments/*/volumes", Output: ""},
 		ssh.MockCommand{Match: "for d in '/var/tmp'/teploy-backup.", Output: "/var/tmp/teploy-backup.old\n"},
