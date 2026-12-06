@@ -135,7 +135,7 @@ func TestBackupKeygenPrintsAUsablePair(t *testing.T) {
 	if err != nil || len(ids) != 1 {
 		t.Fatalf("the printed output must parse as an identity file: %v", err)
 	}
-	if !strings.Contains(b.String(), "# public key: age1") {
+	if !strings.Contains(b.String(), "# public key: age1pq1") {
 		t.Fatalf("%s", b.String())
 	}
 	var j bytes.Buffer
@@ -151,6 +151,38 @@ func TestBackupKeygenPrintsAUsablePair(t *testing.T) {
 	}
 	if backup.ValidateRecipient(dto.Public) != nil || !strings.HasPrefix(dto.Private, "AGE-SECRET-KEY-") {
 		t.Fatalf("%+v", dto)
+	}
+}
+
+// The default is hybrid; classical is an explicit opt-in that warns on the
+// warning stream and never inside the identity output.
+func TestBackupKeygenDefaultsToHybridAndClassicalWarns(t *testing.T) {
+	var out, warn bytes.Buffer
+	if err := writeBackupKeygenType(&out, &warn, false, "pq"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "# public key: age1pq1") || warn.Len() != 0 {
+		t.Fatalf("default must be hybrid and silent: %s / %s", out.String(), warn.String())
+	}
+	cmd := newBackupKeygenCmd(&Flags{})
+	if f := cmd.Flags().Lookup("type"); f == nil || f.DefValue != "pq" {
+		t.Fatalf("--type must default to pq: %+v", f)
+	}
+	out.Reset()
+	if err := writeBackupKeygenType(&out, &warn, false, "classical"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "age1pq1") || strings.Contains(out.String(), "Warning") {
+		t.Fatalf("classical output: %s", out.String())
+	}
+	if !strings.Contains(warn.String(), "quantum") {
+		t.Fatalf("classical must warn: %q", warn.String())
+	}
+	if ids, err := age.ParseIdentities(strings.NewReader(out.String())); err != nil || len(ids) != 1 {
+		t.Fatalf("classical output must parse: %v", err)
+	}
+	if err := writeBackupKeygenType(&out, &warn, false, "rsa"); err == nil {
+		t.Fatal("unknown type accepted")
 	}
 }
 

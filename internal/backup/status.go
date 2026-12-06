@@ -172,6 +172,21 @@ type FleetStatus struct {
 	Warnings        []string `json:"warnings,omitempty"`
 }
 
+// ClassicalRecipientRemedy is the migration path off a classical-only recovery
+// recipient: a hybrid owner key, then the server's hybrid identity
+// (/etc/teploy/age-pq-key) and hybrid writes for every app's secrets.
+const ClassicalRecipientRemedy = "teploy backup keygen (hybrid by default), teploy server backup-policy set --host <server> --recipient <age1pq1...>, then teploy secret rekey-pq --app <app> --host <server> for each app"
+
+// ClassicalRecipientWarning is a warning, never a failure: a classical
+// (X25519-only) recipient still encrypts, it is just not post-quantum. Empty
+// when there is no recipient or it is hybrid (age1pq1...).
+func ClassicalRecipientWarning(recipient string) string {
+	if recipient == "" || isHybridRecipient(recipient) {
+		return ""
+	}
+	return "the backup recovery recipient is classical-only (X25519, no hybrid age1pq1 key), so objects stored now are not protected against a future quantum adversary: " + ClassicalRecipientRemedy
+}
+
 // ReadFleetStatus builds the report. A failure to read one thing (the bucket,
 // one container's databases) is reported in the report; only a failure to read
 // the server itself is an error.
@@ -196,6 +211,9 @@ func ReadFleetStatus(ctx context.Context, exec ssh.Executor, now time.Time) (Fle
 		st.Policy.HeartbeatHosts = append(st.Policy.HeartbeatHosts, strings.TrimSuffix(h, "/..."))
 	}
 	st.Encrypted = policy.Recipient != ""
+	if w := ClassicalRecipientWarning(policy.Recipient); w != "" {
+		st.Warnings = append(st.Warnings, w)
+	}
 	st.Target = StatusTarget{
 		Configured: target.Bucket != "", Bucket: target.Bucket, Region: target.Region, Endpoint: target.Endpoint,
 		Prefix: target.Prefix, HasCredentials: target.HasCredentials, PreviousPrefixes: target.PreviousPrefixes,

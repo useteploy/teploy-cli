@@ -1022,6 +1022,10 @@ func doctorBackupPolicyCheck(ctx context.Context, exec ssh.Executor, now time.Ti
 			fails = append(fails, "the policy encrypts backups but age is not installed, so every backup is refused")
 			remedies = append(remedies, "teploy setup, or on the server: apt-get install age")
 		}
+		if w := backup.ClassicalRecipientWarning(st.Policy.Recipient); w != "" {
+			warns = append(warns, "the recovery recipient is classical-only (X25519): backups are not post-quantum")
+			remedies = append(remedies, backup.ClassicalRecipientRemedy)
+		}
 		switch {
 		case st.Policy.Interval == "":
 		case st.LastRun == nil:

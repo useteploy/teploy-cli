@@ -940,37 +940,48 @@ func newBackupKeygenCmd(flags *Flags) *cobra.Command {
 			"is printed once, here, and is not written anywhere: store it offline. Without\n" +
 			"it, a lost server's backups cannot be read. Give the public key to\n" +
 			"`teploy server backup-policy set --recipient`, then prove the private key\n" +
-			"works: `teploy backup fetch <key> --identity <file>`.",
+			"works: `teploy backup fetch <key> --identity <file>`.\n\n" +
+			"The key is a hybrid post-quantum age key (ML-KEM-768 + X25519, an age1pq1...\n" +
+			"recipient) by default, so backups stored today stay confidential against a\n" +
+			"future quantum adversary. The server needs age v1.4.0 for hybrid keys\n" +
+			"(teploy server backup-preflight --install-tools). `--type classical` makes a\n" +
+			"classical X25519 key instead, for hosts that cannot run age v1.4.0 yet; it\n" +
+			"warns, and is not recommended.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return writeBackupKeygenType(os.Stdout, flags.JSON, keyType)
+			return writeBackupKeygenType(os.Stdout, os.Stderr, flags.JSON, keyType)
 		},
 	}
-	cmd.Flags().StringVar(&keyType, "type", "classical", "recovery key type: classical (default) or pq")
+	cmd.Flags().StringVar(&keyType, "type", "pq", "recovery key type: pq (default, hybrid post-quantum age1pq1...) or classical (X25519 only, opt-in, warns)")
 	return cmd
 }
 
+// classicalKeygenWarning is printed (to stderr, never into the identity output)
+// when the owner explicitly opts into a classical recovery key.
+const classicalKeygenWarning = "Warning: --type classical makes an X25519-only recovery key. Backups encrypted to it can be recorded now and decrypted by a future quantum computer. Prefer the default hybrid key (age1pq1...) unless this host cannot run age v1.4.0; migrate later with `teploy backup keygen` and `teploy secret rekey-pq`."
+
 func writeBackupKeygen(w io.Writer, jsonOut bool) error {
-	return writeBackupKeygenType(w, jsonOut, "classical")
+	return writeBackupKeygenType(w, io.Discard, jsonOut, "pq")
 }
 
-func writeBackupKeygenType(w io.Writer, jsonOut bool, keyType string) error {
+func writeBackupKeygenType(w, warn io.Writer, jsonOut bool, keyType string) error {
 	var public, private string
 	switch keyType {
-	case "classical":
-		id, err := age.GenerateX25519Identity()
-		if err != nil {
-			return fmt.Errorf("generating a classical keypair: %w", err)
-		}
-		public, private = id.Recipient().String(), id.String()
 	case "pq":
 		id, err := age.GenerateHybridIdentity()
 		if err != nil {
 			return fmt.Errorf("generating a hybrid keypair: %w", err)
 		}
 		public, private = id.Recipient().String(), id.String()
+	case "classical":
+		fmt.Fprintln(warn, classicalKeygenWarning)
+		id, err := age.GenerateX25519Identity()
+		if err != nil {
+			return fmt.Errorf("generating a classical keypair: %w", err)
+		}
+		public, private = id.Recipient().String(), id.String()
 	default:
-		return fmt.Errorf("key type must be classical or pq")
+		return fmt.Errorf("key type must be pq or classical")
 	}
 	if jsonOut {
 		return json.NewEncoder(w).Encode(map[string]any{"machine_interface": MachineInterface, "public_key": public, "private_key": private})
