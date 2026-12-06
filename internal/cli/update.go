@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/useteploy/teploy/internal/releasesign"
 )
 
 const (
@@ -72,6 +74,11 @@ func runUpdate(ctx context.Context, currentVersion string, force bool) error {
 		fmt.Println("Already up to date")
 		return nil
 	}
+	// Signed manifests stay valid after their promotion window, so an
+	// older signed release replayed as "latest" must not downgrade.
+	if !force && releaseCompare(latestVersion, currentVersion) < 0 {
+		return fmt.Errorf("latest release %s is older than the installed %s — refusing to downgrade (use --force to override)", latestVersion, currentVersion)
+	}
 
 	goos := runtime.GOOS
 	goarch := runtime.GOARCH
@@ -110,6 +117,16 @@ func runUpdate(ctx context.Context, currentVersion string, force bool) error {
 		return fmt.Errorf("checksum mismatch for %s — refusing to install (want %s, got %s)", assetName, want, got)
 	}
 	fmt.Println("  Checksum verified")
+
+	signed, err := verifyReleaseSignatures(ctx, latest.TagName, assetName, archive, checksums, time.Now())
+	if err != nil {
+		return fmt.Errorf("release signature verification failed — refusing to install: %w", err)
+	}
+	if signed {
+		fmt.Println("  Release signatures verified (Ed25519 + ML-DSA-65)")
+	} else {
+		fmt.Println("  Warning: legacy release without dual signatures; verified by checksum only")
+	}
 
 	// Extract the teploy binary from the archive.
 	binData, err := extractBinary(archive, ext, binName)
@@ -212,6 +229,9 @@ func downloadToBytes(ctx context.Context, url string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("GET %s: %w", url, errAssetNotFound)
+	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("GET %s returned status %d", url, resp.StatusCode)
 	}
@@ -223,6 +243,61 @@ func downloadToBytes(ctx context.Context, url string) ([]byte, error) {
 		return nil, fmt.Errorf("download from %s exceeds the %d MB update size limit", url, maxUpdateBytes>>20)
 	}
 	return data, nil
+}
+
+// errAssetNotFound marks a release asset that does not exist (HTTP 404).
+var errAssetNotFound = errors.New("release asset not found")
+
+// requireDualSignature is the staged PQ rollout switch. Release N (v0.1.60)
+// verifies a dual-signed release whenever it carries manifest.json and
+// then requires BOTH the Ed25519 and the ML-DSA-65 signature, but still
+// installs a legacy release that has no manifest at all (checksum only),
+// so it can be rolled back to and older clients can update through it.
+// Release N+1 sets this to true: from then on a release without a valid
+// dual-signed manifest is refused.
+const requireDualSignature = false
+
+// verifyReleaseSignatures checks the release's dual-signed manifest
+// against the embedded stable root and binds the downloaded archive and
+// checksums.txt to it. It reports whether the release was dual-signed.
+// Once a manifest exists, a missing or invalid signature is fatal: there
+// is no single-signature acceptance path.
+func verifyReleaseSignatures(ctx context.Context, tag, assetName string, archive, checksums []byte, now time.Time) (bool, error) {
+	base := fmt.Sprintf("%s/%s/", downloadBase, tag)
+	manifest, err := downloadToBytes(ctx, base+"manifest.json")
+	if errors.Is(err, errAssetNotFound) {
+		if requireDualSignature {
+			return false, errors.New("release has no dual-signed manifest")
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	edSig, err := downloadToBytes(ctx, base+"manifest.ed25519.sig")
+	if err != nil {
+		return false, fmt.Errorf("dual-signed release is missing its Ed25519 signature: %w", err)
+	}
+	pqSig, err := downloadToBytes(ctx, base+"manifest.mldsa65.sig")
+	if err != nil {
+		return false, fmt.Errorf("dual-signed release is missing its ML-DSA-65 signature: %w", err)
+	}
+	return true, verifySignedRelease(manifest, edSig, pqSig, tag, assetName, archive, checksums, now)
+}
+
+func verifySignedRelease(manifest, edSig, pqSig []byte, tag, assetName string, archive, checksums []byte, now time.Time) error {
+	root, err := releasesign.StableRoot()
+	if err != nil {
+		return err
+	}
+	m, err := root.VerifyInstalledUpdate(manifest, edSig, pqSig, tag, now)
+	if err != nil {
+		return err
+	}
+	if err := m.VerifyChecksumsData(checksums); err != nil {
+		return err
+	}
+	return m.VerifyArchiveData(assetName, archive)
 }
 
 // checksumFor returns the hex sha256 recorded for asset in a goreleaser

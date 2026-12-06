@@ -1,72 +1,178 @@
 name: Release
 
+# Dual-signed production releases (Ed25519 + ML-DSA-65), docs/release-signing.md.
+#
+# 1. Pushing a vX.Y.Z tag runs CI on the exact commit, builds once with
+#    GoReleaser, gates the exact archives and stages a draft release signed
+#    by the online Ed25519 publisher key (environment `cli-release`).
+# 2. The offline custodian co-signs the draft manifest with the ML-DSA-65
+#    root seed (scripts/offline-cosign.sh).
+# 3. Dispatching this workflow with the tag and base64 signature verifies
+#    both signatures over the exact assets, publishes the release as latest
+#    and renders Homebrew/Scoop from the verified published assets.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Production tag to promote (vX.Y.Z)
+        required: true
+      signature:
+        description: Base64 raw offline ML-DSA-65 signature over the draft manifest
+        required: true
 
-# Least privilege by default (audit T61): the workflow as a whole is
-# read-only; only the publishing job escalates to contents: write.
 concurrency:
   group: teploy-release-distribution
   cancel-in-progress: false
 
+# Least privilege by default (audit T61): the workflow as a whole is
+# read-only; only the signing jobs escalate to contents: write.
 permissions:
   contents: read
 
 jobs:
   verify:
-    # The exact commit being released must pass the same gates CI runs —
-    # previously the tag pipeline published without running a single test
+    # The exact commit being released must pass the same gates CI runs
     # (audit F64).
+    if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
 
-  release:
+  prepare:
+    if: github.event_name == 'push'
     needs: verify
     runs-on: ubuntu-latest
+    environment: cli-release
     permissions:
       contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26'
+          go-version-file: go.mod
+      - name: Validate tag and provision tools
+        env:
+          STABLE_ROOT: ${{ vars.CLI_ROOT_JSON }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          printf '%s' "$STABLE_ROOT" > "$RUNNER_TEMP/root.json"
+          # The environment's root must be the root embedded in the client.
+          cmp "$RUNNER_TEMP/root.json" internal/releasesign/roots/stable.json
+          go build -o "$RUNNER_TEMP/teploy-release" ./cmd/teploy-release
+          go build -o "$RUNNER_TEMP/teploy-verify" ./cmd/teploy-verify
+      - name: Gate signing interoperability
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src golang:1.26-alpine3.23 \
+            sh -ec 'apk add --no-cache bash python3 ruby openssl git tar jq && git config --global --add safe.directory /src && bash scripts/test-release-signing.sh'
+      - name: Refuse an existing release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists" >&2
+            exit 1
+          fi
+          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$GITHUB_SHA" ]]
       - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
-          # goreleaser v2 only (the config is `version: 2`): a new major
-          # cannot change the release on its own on a release day.
+          # goreleaser v2 only (the config is `version: 2`).
           version: '~> v2'
-          args: release --clean
+          args: release --clean --skip=publish,announce
+      - name: Gate exact archives and publish publisher-signed draft
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ED_KEY: ${{ secrets.CLI_ED25519_PKCS8_BASE64 }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$ED_KEY" | base64 --decode > "$key"
+          unset ED_KEY
+          python3 scripts/gate-release-archives.py dist "$RUNNER_TEMP/teploy-release" > dist/gate.json
+          "$RUNNER_TEMP/teploy-release" assemble "$RUNNER_TEMP/root.json" "$TAG" "$GITHUB_SHA" "$GITHUB_RUN_NUMBER" dist "$key"
+          gh release create "$TAG" dist/teploy_*.tar.gz dist/teploy_*.zip dist/checksums.txt \
+            dist/manifest.json dist/manifest.ed25519.sig dist/gate.json \
+            --draft --verify-tag --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "teploy $TAG. Dual-signed (Ed25519 + ML-DSA-65); see docs/release-signing.md to verify."
+          echo "Draft staged. Co-sign offline: scripts/offline-cosign.sh $TAG <root.json> <offline.seed>" >> "$GITHUB_STEP_SUMMARY"
+          echo "manifest.json sha256: $(sha256sum dist/manifest.json | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+          echo "gate.json sha256: $(sha256sum dist/gate.json | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: cli-release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      CHANNEL: stable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Validate tag and provision tools
+        env:
+          STABLE_ROOT: ${{ vars.CLI_ROOT_JSON }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          printf '%s' "$STABLE_ROOT" > "$RUNNER_TEMP/root.json"
+          cmp "$RUNNER_TEMP/root.json" internal/releasesign/roots/stable.json
+          go build -o "$RUNNER_TEMP/teploy-release" ./cmd/teploy-release
+          go build -o "$RUNNER_TEMP/teploy-verify" ./cmd/teploy-verify
+      - name: Verify complete draft and publish release
+        env:
+          SIGNATURE: ${{ inputs.signature }}
+        run: |
+          state=$(gh release view "$TAG" --json isDraft,isPrerelease --jq '[.isDraft,.isPrerelease] | @tsv')
+          case "$state" in
+            $'false\tfalse') exit 0 ;; # Retry distribution from a published release.
+            $'true\tfalse') ;;
+            *) echo "Expected a production draft" >&2; exit 1 ;;
+          esac
+          printf '%s' "$SIGNATURE" | base64 --decode > "$RUNNER_TEMP/manifest.mldsa65.sig"
+          [[ "$(wc -c < "$RUNNER_TEMP/manifest.mldsa65.sig")" -eq 3309 ]]
+          gh release upload "$TAG" "$RUNNER_TEMP/manifest.mldsa65.sig" --clobber
+          bash scripts/verify-staging-release.sh draft
+          gh release edit "$TAG" --draft=false --latest
+      - name: Download and verify the published release
+        run: bash scripts/verify-staging-release.sh published
       - name: Check out the Homebrew tap
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: useteploy/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: distribution/homebrew-tap
       - name: Check out the Scoop bucket
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: useteploy/scoop-bucket
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: distribution/scoop-bucket
-      - name: Render distribution manifests from release checksums
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
+      - name: Render distribution manifests from the verified published assets
         run: |
-          python3 scripts/render-distribution.py "$RELEASE_TAG" dist/checksums.txt distribution/homebrew-tap distribution/scoop-bucket
+          python3 scripts/render-distribution.py --channel stable --verifier "$RUNNER_TEMP/teploy-verify" \
+            --root "$RUNNER_TEMP/root.json" --tag "$TAG" --artifacts "$RUNNER_TEMP/published" \
+            --tap distribution/homebrew-tap --bucket distribution/scoop-bucket
+          ruby -c distribution/homebrew-tap/teploy.rb
+          python3 -m json.tool distribution/scoop-bucket/teploy.json >/dev/null
       - name: Publish distribution manifests
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          for repo in distribution/homebrew-tap distribution/scoop-bucket; do
-            git -C "$repo" config user.name github-actions[bot]
-            git -C "$repo" config user.email 41898282+github-actions[bot]@users.noreply.github.com
-            if [ -f "$repo/teploy.rb" ]; then git -C "$repo" add teploy.rb; else git -C "$repo" add teploy.json; fi
+          for entry in homebrew-tap:teploy.rb scoop-bucket:teploy.json; do
+            repo="distribution/${entry%:*}"
+            git -C "$repo" config user.name 'github-actions[bot]'
+            git -C "$repo" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git -C "$repo" add -- "${entry#*:}"
             if ! git -C "$repo" diff --cached --quiet; then
-              git -C "$repo" commit -m "Update teploy to $RELEASE_TAG"
+              git -C "$repo" commit -m "Update teploy to $TAG"
               git -C "$repo" pull --rebase
               git -C "$repo" push
             fi

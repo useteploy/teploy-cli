@@ -19,7 +19,7 @@ import (
 
 const usage = `teploy-release keygen-ed PRIVATE.pkcs8 PUBLIC.der
 teploy-release keygen-pq PRIVATE.seed PUBLIC.der
-teploy-release root EPOCH ED-PUBLIC.der PQ-PUBLIC.der ROOT.json
+teploy-release root EPOCH ED-PUBLIC.der PQ-PUBLIC.der ROOT.json [staging|stable]
 teploy-release gate ARTIFACT-DIR
 teploy-release assemble ROOT.json TAG REVISION SEQUENCE ARTIFACT-DIR PRIVATE.pkcs8
 teploy-release cosign ROOT.json TAG APPROVED-REVISION ARTIFACT-DIR APPROVAL.json GATE.json PRIVATE.seed`
@@ -90,8 +90,12 @@ func run(args []string, now time.Time) error {
 		}
 		return writeNew(args[2], der, 0644)
 	case "root":
-		if len(args) != 5 {
+		if len(args) != 5 && len(args) != 6 {
 			break
+		}
+		channel := releasesign.Channel
+		if len(args) == 6 {
+			channel = args[5]
 		}
 		epoch, err := strconv.ParseUint(args[1], 10, 64)
 		if err != nil {
@@ -101,7 +105,7 @@ func run(args []string, now time.Time) error {
 		if err != nil {
 			return err
 		}
-		raw, err := releasesign.Bundle(epoch, der[0], der[1])
+		raw, err := releasesign.BundleFor(channel, epoch, der[0], der[1])
 		if err != nil {
 			return err
 		}

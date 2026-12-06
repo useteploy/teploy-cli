@@ -53,7 +53,7 @@ jobs:
           go test ./...
           go vet ./...
           docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" -w /src golang:1.26-alpine3.23 \
-            sh -ec 'apk add --no-cache bash python3 ruby openssl git tar && git config --global --add safe.directory /src && bash scripts/test-release-signing.sh'
+            sh -ec 'apk add --no-cache bash python3 ruby openssl git tar jq && git config --global --add safe.directory /src && bash scripts/test-release-signing.sh'
       - name: Prepare disposable local version tag
         if: inputs.phase == 'prepare'
         run: |
@@ -116,7 +116,8 @@ jobs:
         with:
           repository: useteploy/homebrew-tap
           ref: refs/heads/staging
-          token: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN }}
+          # Repository-scoped deploy key; a ruleset keeps it off main.
+          ssh-key: ${{ secrets.CLI_STAGING_TAP_DEPLOY_KEY }}
           path: distribution/homebrew-tap
       - name: Check out the staging Scoop bucket
         if: inputs.phase == 'promote'
@@ -124,7 +125,7 @@ jobs:
         with:
           repository: useteploy/scoop-bucket
           ref: refs/heads/staging
-          token: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN }}
+          ssh-key: ${{ secrets.CLI_STAGING_BUCKET_DEPLOY_KEY }}
           path: distribution/scoop-bucket
       - name: Render, validate and update staging distribution
         if: inputs.phase == 'promote'

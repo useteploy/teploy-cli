@@ -4,6 +4,27 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.1.60] - 2026-12-05
+
+### Security
+
+- Production releases are dual-signed: a canonical `manifest.json` binding the
+  version, Git revision and every archive plus `checksums.txt`, signed with
+  Ed25519 (online CI publisher key) and ML-DSA-65 (offline co-signer). The
+  release workflow now runs prepare (publisher-signed draft) -> offline
+  co-sign (`scripts/offline-cosign.sh`) -> promote (both signatures verified
+  over the exact assets before publishing and before Homebrew/Scoop render).
+- `teploy update` verifies the dual-signed manifest against the embedded stable
+  root (`internal/releasesign/roots/stable.json`) and requires BOTH signatures
+  whenever a release carries a manifest. Staged rollout: this release still
+  installs a legacy release without a manifest (checksum only, with a warning);
+  the next release makes the dual signature mandatory. `teploy update` also
+  refuses to downgrade without `--force`.
+- `teploy-release root ... stable` and `teploy-verify --channel stable` support
+  the production channel (`vX.Y.Z` tags) next to staging.
+
+## [0.1.59] - 2026-12-05
+
 ### Changed
 
 - `teploy backup keygen` now generates a hybrid post-quantum recovery key
