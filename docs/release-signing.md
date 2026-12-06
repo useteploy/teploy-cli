@@ -24,15 +24,14 @@ Provision the verifier and the exact root bytes out of band. Authenticate both
 using the provisioning record. Set `CLI_STAGING_ROOT_JSON` and
 `CLI_STAGING_ED25519_PKCS8_BASE64` in the protected `cli-staging-release`
 GitHub environment as a variable and secret, respectively. Limit the
-environment to the staging branch and require approval. Distribution
-credentials are two repository-scoped deploy keys with write access,
-`CLI_STAGING_TAP_DEPLOY_KEY` (useteploy/homebrew-tap) and
-`CLI_STAGING_BUCKET_DEPLOY_KEY` (useteploy/scoop-bucket), in the same
-environment. GitHub refuses one deploy key on two repositories, and a personal
-token cannot be kept off production branches, so each repository has a
-`protect-main` ruleset (restrict updates, deletions and force pushes on `main`,
-bypass for repository admins only) that rejects the deploy keys on `main`.
-Provision the `staging` branches. `CLI_STAGING_DISTRIBUTION_TOKEN` is not used. Keep the ML-DSA-65
+environment to the staging branch and require approval. Provide
+`CLI_STAGING_DISTRIBUTION_TOKEN`, a fine-grained token limited to
+`useteploy/homebrew-tap` and `useteploy/scoop-bucket` with Contents
+read/write, as an environment secret. Provision their `staging` branches.
+Deploy keys are disabled by organisation policy, and any token of an
+organisation admin bypasses branch rulesets, so keeping that token off the
+production `main` branches needs a dedicated non-admin account or GitHub App;
+until then it relies on the workflow only pushing `refs/heads/staging`. Keep the ML-DSA-65
 seed offline. Root rotation requires independently provisioning the new root
 with an increased epoch before verifying a release signed by its keys.
 

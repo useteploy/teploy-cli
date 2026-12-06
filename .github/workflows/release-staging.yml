@@ -116,8 +116,7 @@ jobs:
         with:
           repository: useteploy/homebrew-tap
           ref: refs/heads/staging
-          # Repository-scoped deploy key; a ruleset keeps it off main.
-          ssh-key: ${{ secrets.CLI_STAGING_TAP_DEPLOY_KEY }}
+          token: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN }}
           path: distribution/homebrew-tap
       - name: Check out the staging Scoop bucket
         if: inputs.phase == 'promote'
@@ -125,7 +124,7 @@ jobs:
         with:
           repository: useteploy/scoop-bucket
           ref: refs/heads/staging
-          ssh-key: ${{ secrets.CLI_STAGING_BUCKET_DEPLOY_KEY }}
+          token: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN }}
           path: distribution/scoop-bucket
       - name: Render, validate and update staging distribution
         if: inputs.phase == 'promote'
