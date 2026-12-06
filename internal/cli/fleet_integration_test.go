@@ -217,7 +217,8 @@ func TestFleetIntegration(t *testing.T) {
 	f.waitFor("minio", "curl -fs "+itEndpoint+"/minio/health/live")
 	f.awsIT("s3 mb s3://itfleet")
 	keygen := func(file string) string {
-		c := exec.Command(f.local, "backup", "keygen")
+		// Classical on purpose: these scenarios exercise the age v1.2.1 path.
+		c := exec.Command(f.local, "backup", "keygen", "--type", "classical")
 		b, err := c.Output()
 		if err != nil {
 			t.Fatalf("keygen: %v", err)
@@ -1585,7 +1586,7 @@ http.server.HTTPServer(("127.0.0.1",` + itHookPort + `),H).serve_forever()
 		// (Earlier scenarios ran with no /etc/teploy, so this user may hold its own.)
 		f.sh(`rm -f "$HOME"/.config/teploy/backup-policy.json`)
 		rotated := strings.TrimSpace(strings.Split(strings.SplitN(func() string {
-			c := exec.Command(f.local, "backup", "keygen")
+			c := exec.Command(f.local, "backup", "keygen", "--type", "classical")
 			b, err := c.Output()
 			if err != nil {
 				t.Fatal(err)

@@ -21,6 +21,19 @@ type DBSetupOptions struct {
 	MaxTTL      string // max lease TTL (default "24h")
 }
 
+// postgresConnURL is OpenBao's connection_url template. A database accessory on
+// the private teploy network (remote=false, the only case wired today) keeps
+// sslmode=disable, as before. A remote database (one reached over a network
+// teploy does not own) must use sslmode=verify-full, so the admin credentials
+// never cross it unauthenticated or in clear.
+func postgresConnURL(host, db string, remote bool) string {
+	mode := "disable"
+	if remote {
+		mode = "verify-full"
+	}
+	return fmt.Sprintf("postgresql://{{username}}:{{password}}@%s:5432/%s?sslmode=%s", host, db, mode)
+}
+
 // dbRoleName / dbConnName are the OpenBao paths for this app's DB engine.
 func dbRoleName(app string) string { return app + "-role" }
 func dbConnName(app string) string { return app + "-db" }
@@ -61,7 +74,7 @@ func (c *Client) EnableDatabaseSecrets(ctx context.Context, opts DBSetupOptions)
 	// the ephemeral roles; {{username}}/{{password}} are OpenBao's templating.
 	// The whole config — including the admin password — rides stdin as JSON
 	// (`write <path> -`), never the docker exec argv (C08).
-	connURL := fmt.Sprintf("postgresql://{{username}}:{{password}}@%s:5432/%s?sslmode=disable", dbHost, opts.DBName)
+	connURL := postgresConnURL(dbHost, opts.DBName, false)
 	cfg, err := json.Marshal(map[string]string{
 		"plugin_name":    "postgresql-database-plugin",
 		"allowed_roles":  dbRoleName(opts.App),
@@ -152,7 +165,7 @@ func (c *Client) EnableStaticRole(ctx context.Context, opts StaticRoleOptions) e
 	// Connection with allowed_roles "*" so dynamic + static roles both work.
 	// Same stdin JSON transport as the dynamic path — the admin password
 	// never enters an argv (C08).
-	connURL := fmt.Sprintf("postgresql://{{username}}:{{password}}@%s:5432/%s?sslmode=disable", dbHost, opts.DBName)
+	connURL := postgresConnURL(dbHost, opts.DBName, false)
 	cfg, err := json.Marshal(map[string]string{
 		"plugin_name":    "postgresql-database-plugin",
 		"allowed_roles":  "*",

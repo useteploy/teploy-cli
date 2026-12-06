@@ -59,6 +59,10 @@ type ServerConfig struct {
 	// addresses this node auto-joins on boot.
 	NodeID    string
 	RetryJoin []string
+	// RetryJoinCACertFile, when set, is the container path of the internal CA
+	// that signs every node's listener cert: retry_join then verifies the
+	// leader (https leader_api_addr) instead of joining over plain HTTP.
+	RetryJoinCACertFile string
 }
 
 // RenderServerConfig produces the OpenBao config.hcl. disable_mlock is set
@@ -70,7 +74,11 @@ func RenderServerConfig(c ServerConfig) string {
 	if c.NodeID != "" {
 		fmt.Fprintf(&b, "storage \"raft\" {\n  path    = %q\n  node_id = %q\n", c.StoragePath, c.NodeID)
 		for _, peer := range c.RetryJoin {
-			fmt.Fprintf(&b, "  retry_join {\n    leader_api_addr = %q\n  }\n", peer)
+			fmt.Fprintf(&b, "  retry_join {\n    leader_api_addr = %q\n", peer)
+			if c.RetryJoinCACertFile != "" {
+				fmt.Fprintf(&b, "    leader_ca_cert_file = %q\n", c.RetryJoinCACertFile)
+			}
+			b.WriteString("  }\n")
 		}
 		b.WriteString("}\n\n")
 	} else {

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/age"
 	"github.com/useteploy/teploy/internal/ssh"
 )
 
@@ -391,6 +392,10 @@ func TestFleetStatusCoverage(t *testing.T) {
 	if len(st.LeftoverWorkspaces) != 1 {
 		t.Fatalf("leftovers: %v", st.LeftoverWorkspaces)
 	}
+	// A classical owner recipient is a warning (with the rekey-pq path), not a failure.
+	if !strings.Contains(strings.Join(st.Warnings, "\n"), "classical-only") || !strings.Contains(strings.Join(st.Warnings, "\n"), "secret rekey-pq") {
+		t.Fatalf("classical recipient must warn: %v", st.Warnings)
+	}
 	if strings.Join(st.UncoveredDatabases, ",") != "stray" {
 		t.Fatalf("uncovered: %v", st.UncoveredDatabases)
 	}
@@ -631,5 +636,21 @@ func TestChildPIDs(t *testing.T) {
 	}
 	if len(childPIDs(1)) == 0 {
 		t.Fatal("pid 1 has children")
+	}
+}
+
+func TestClassicalRecipientWarningOnlyForClassical(t *testing.T) {
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := ClassicalRecipientWarning(id.Recipient().String()); w != "" {
+		t.Fatalf("hybrid recipient warned: %s", w)
+	}
+	if w := ClassicalRecipientWarning(""); w != "" {
+		t.Fatalf("no recipient warned: %s", w)
+	}
+	if w := ClassicalRecipientWarning(testOwnerRecipient); !strings.Contains(w, "rekey-pq") {
+		t.Fatalf("classical recipient: %q", w)
 	}
 }

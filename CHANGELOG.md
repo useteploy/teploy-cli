@@ -4,6 +4,25 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Changed
+
+- `teploy backup keygen` now generates a hybrid post-quantum recovery key
+  (ML-KEM-768 + X25519, `age1pq1...`) by default. `--type classical` still makes an
+  X25519-only key as an explicit opt-in and prints a warning on stderr (never into
+  the identity output). Hybrid keys need age v1.4.0 on the server
+  (`teploy server backup-preflight --install-tools`).
+- `teploy doctor` (backup-policy check) and `teploy backup status` warn, without
+  failing, when a server's backup recovery recipient is classical-only, and point at
+  `teploy backup keygen`, `backup-policy set --recipient age1pq1...` and
+  `teploy secret rekey-pq`.
+
+### Added
+
+- OpenBao TLS groundwork (not yet wired into setup; no deployment changes): an
+  internal CA that issues node certificates, `leader_ca_cert_file` for Raft
+  `retry_join`, and a Postgres connection URL helper that uses `sslmode=verify-full`
+  for remote databases (the local accessory keeps `sslmode=disable`).
+
 ## [0.1.56] - 2026-11-27
 
 ### Added

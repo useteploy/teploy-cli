@@ -916,8 +916,8 @@ plus the roles (`pg_dumpall --globals-only`).
 #### Encryption and recovery
 
 ```bash
-teploy backup keygen                # prints a recovery keypair once; stored nowhere
-teploy server backup-policy set --host prod --recipient age1...
+teploy backup keygen                # prints a hybrid PQ recovery keypair once; stored nowhere
+teploy server backup-policy set --host prod --recipient age1pq1...
 # The drill, and the way back from a lost server (runs here, needs only aws,
 # the bucket credentials and the recovery key):
 TEPLOY_S3_ACCESS_KEY=... TEPLOY_S3_SECRET_KEY=... \
@@ -1094,9 +1094,13 @@ Install the pinned Linux age v1.4.0 tool pair on the host with
 Preflight reports whether hybrid encryption round-trips under the scheduled
 tool path. Classical backups continue to work with age v1.2.1.
 
-Generate the owner key with `teploy backup keygen --type pq` and save it
-offline. The default for Teploy key generation is `--type classical`.
+Generate the owner key with `teploy backup keygen` and save it offline. The
+default is a hybrid post-quantum key (`--type pq`, an `age1pq1...` recipient).
+`--type classical` still makes an X25519-only key for hosts that cannot run
+age v1.4.0 yet; it is an explicit opt-in and prints a warning.
 Set the backup policy's `--recipient` to the new `age1pq1...` public key.
+While a server's policy recipient is classical, `teploy doctor` and
+`teploy backup status` warn (they do not fail) and point here.
 Teploy probes the host and pairs the owner recipient with the server's
 hybrid key before saving the policy. Keep older owner keys for older objects.
 
