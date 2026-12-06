@@ -34,8 +34,14 @@ func MLDSASPKI(pq *mldsa65.PublicKey) ([]byte, error) {
 	})
 }
 
+// Bundle builds a staging root.
 func Bundle(epoch uint64, edDER, pqDER []byte) ([]byte, error) {
-	raw, err := json.Marshal(RootBundle{RootEpoch: epoch, Product: Product, Channel: Channel, Keys: []RootKey{
+	return BundleFor(Channel, epoch, edDER, pqDER)
+}
+
+// BundleFor builds a root for channel (staging or stable).
+func BundleFor(channel string, epoch uint64, edDER, pqDER []byte) ([]byte, error) {
+	raw, err := json.Marshal(RootBundle{RootEpoch: epoch, Product: Product, Channel: channel, Keys: []RootKey{
 		{Algorithm: "ed25519", ID: Digest(edDER), Active: true, SPKI: edDER},
 		{Algorithm: "mldsa65", ID: Digest(pqDER), Active: true, SPKI: pqDER},
 	}})
@@ -47,8 +53,9 @@ func Bundle(epoch uint64, edDER, pqDER []byte) ([]byte, error) {
 }
 
 func (r *Root) Assemble(tag, revision string, sequence uint64, dir string, key ed25519.PrivateKey, now time.Time) ([]byte, []byte, error) {
-	m := Manifest{Schema: ManifestSchema, Product: Product, Channel: Channel,
-		Version: strings.TrimPrefix(tag, "staging-v"), SourceRevision: revision, Sequence: sequence,
+	prefix, _ := TagPrefix(r.bundle.Channel)
+	m := Manifest{Schema: ManifestSchema, Product: Product, Channel: r.bundle.Channel,
+		Version: strings.TrimPrefix(tag, prefix), SourceRevision: revision, Sequence: sequence,
 		IssuedAt: now.UTC().Format(time.RFC3339), ExpiresAt: now.Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339),
 		Signers: r.signers, Targets: targets()}
 	for i := range m.Targets {

@@ -24,6 +24,7 @@ func run(args []string, stdout io.Writer, now time.Time) error {
 	archive := flags.String("archive", "", "archive to verify before extraction")
 	checksums := flags.String("checksums", "", "checksums.txt to verify")
 	dist := flags.String("emit-checksums", "", "verify all archives in this directory and print verified hashes")
+	allowExpired := flags.Bool("allow-expired", false, "stable channel only: accept a manifest past its promotion window (as teploy update does)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -42,7 +43,15 @@ func run(args []string, stdout io.Writer, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	m, err := trust.VerifyManifest(metadata[1], metadata[2], metadata[3], *product, *channel, *tag, now)
+	var m releasesign.Manifest
+	if *allowExpired {
+		if *channel != releasesign.ChannelStable || *product != releasesign.Product {
+			return errors.New("--allow-expired applies to the stable channel only")
+		}
+		m, err = trust.VerifyInstalledUpdate(metadata[1], metadata[2], metadata[3], *tag, now)
+	} else {
+		m, err = trust.VerifyManifest(metadata[1], metadata[2], metadata[3], *product, *channel, *tag, now)
+	}
 	if err != nil {
 		return err
 	}

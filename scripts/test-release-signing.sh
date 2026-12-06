@@ -284,7 +284,7 @@ fi
 SH
 chmod +x "$stub_bin/gh"
 vtemp="$tmp/verify-runner"
-mkdir -p "$vtemp" "$tmp/stub-state-draft" "$tmp/stub-state-pub" "$tmp/stub-state-mut"
+mkdir -p "$vtemp" "$tmp/stub-state-draft" "$tmp/stub-state-pub" "$tmp/stub-state-mut" "$tmp/stub-state-stable"
 cp "$verify" "$vtemp/teploy-verify"
 cp "$release" "$vtemp/teploy-release"
 cp "$tmp/root.json" "$vtemp/root.json"
@@ -300,4 +300,9 @@ blocked 'mutated asset digest during verification' env \
     STUB_ART="$art" STUB_DRAFT="true" STUB_REV="$revision" STUB_STATE="$tmp/stub-state-mut" STUB_MUTATE="digest" \
     bash scripts/verify-staging-release.sh draft
 grep -F 'Staging release assets changed during verification' "$tmp/rejection.log"
+rm -rf "$vtemp/draft"
+blocked 'staging prerelease verified as a stable release' env \
+    PATH="$stub_bin:$PATH" RUNNER_TEMP="$vtemp" TAG="$tag" GITHUB_REPOSITORY="useteploy/teploy-cli" CHANNEL=stable \
+    STUB_ART="$art" STUB_DRAFT="true" STUB_REV="$revision" STUB_STATE="$tmp/stub-state-stable" \
+    bash scripts/verify-staging-release.sh draft
 echo 'PASS OpenSSL ↔ CIRCL interoperability and staging distribution'

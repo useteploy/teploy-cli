@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"testing"
+	"time"
 )
 
 // TestExtractBinary_BoundedAndSingleRegular is the T48 regression: archive
@@ -63,5 +64,21 @@ func TestExtractBinary_BoundedAndSingleRegular(t *testing.T) {
 	gz4.Close()
 	if _, err := extractBinary(dir.Bytes(), "tar.gz", "teploy"); err == nil {
 		t.Error("directory entry accepted as the binary")
+	}
+}
+
+// TestVerifySignedRelease_RejectsForeignOrPartialSignatures: a manifest
+// that is not signed by the embedded stable root never verifies, and both
+// signatures are mandatory once a manifest is present.
+func TestVerifySignedRelease_RejectsForeignOrPartialSignatures(t *testing.T) {
+	manifest := []byte(`{"schema":"teploy-cli-manifest/v1"}`)
+	for name, sigs := range map[string][2][]byte{
+		"no signatures": {nil, nil},
+		"ed25519 only":  {make([]byte, 64), nil},
+		"garbage both":  {make([]byte, 64), make([]byte, 3309)},
+	} {
+		if err := verifySignedRelease(manifest, sigs[0], sigs[1], "v0.1.60", "teploy_linux_amd64.tar.gz", nil, nil, time.Now()); err == nil {
+			t.Fatalf("%s: accepted", name)
+		}
 	}
 }

@@ -68,11 +68,32 @@ func (m Manifest) VerifyArchive(path string) error {
 	return errors.New("archive filename is absent from manifest")
 }
 
+// VerifyArchiveData checks in-memory archive bytes against the signed target.
+func (m Manifest) VerifyArchiveData(filename string, data []byte) error {
+	for _, t := range m.Targets {
+		if t.OS != "" && t.Filename == filename {
+			if int64(len(data)) != t.Size || Digest(data) != t.SHA256 {
+				return fmt.Errorf("size or SHA-256 mismatch for %s", t.Filename)
+			}
+			return nil
+		}
+	}
+	return errors.New("archive filename is absent from manifest")
+}
+
 // VerifyChecksums checks the signed checksum bytes against the signed matrix.
 func (m Manifest) VerifyChecksums(path string) error {
 	raw, err := ReadMetadata(path)
 	if err != nil {
 		return err
+	}
+	return m.VerifyChecksumsData(raw)
+}
+
+// VerifyChecksumsData is VerifyChecksums for in-memory checksums.txt bytes.
+func (m Manifest) VerifyChecksumsData(raw []byte) error {
+	if len(raw) > maxMetadataSize {
+		return errors.New("checksums.txt exceeds size limit")
 	}
 	expected := make(map[string]string)
 	for _, t := range m.Targets {

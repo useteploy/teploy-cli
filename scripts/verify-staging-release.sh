@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
-# Verify the exact assets of a staging draft or published prerelease.
+# Verify the exact assets of a signed draft or published release.
+# CHANNEL=staging (default) expects a prerelease; CHANNEL=stable expects a
+# full release verified against the stable root.
 set -euo pipefail
+channel="${CHANNEL:-staging}"
+case "$channel" in
+    staging) prerelease=true ;;
+    stable) prerelease=false ;;
+    *) exit 2 ;;
+esac
 case "$1" in
     draft) draft=true ;;
     published) draft=false ;;
@@ -13,7 +21,7 @@ assets=(teploy_{darwin,linux}_{amd64,arm64}.tar.gz teploy_windows_{amd64,arm64}.
 expected=$(jq -cn '$ARGS.positional | sort' --args "${assets[@]}")
 check_inventory() {
     release=$(gh release view "$TAG" --json assets,isDraft,isPrerelease,targetCommitish)
-    jq -e --argjson draft "$draft" '.isDraft == $draft and .isPrerelease' <<< "$release" >/dev/null
+    jq -e --argjson draft "$draft" --argjson pre "$prerelease" '.isDraft == $draft and .isPrerelease == $pre' <<< "$release" >/dev/null
     actual=$(jq -c '[.assets[].name] | sort' <<< "$release")
     [[ "$actual" == "$expected" ]] || { echo "Unexpected staging release asset inventory" >&2; exit 1; }
 }
@@ -28,7 +36,7 @@ for asset in "${assets[@]}"; do
 done
 gh release download "$TAG" --dir "$dir" "${patterns[@]}"
 "$RUNNER_TEMP/teploy-verify" --root "$RUNNER_TEMP/root.json" \
-    --product teploy-cli --channel staging --tag "$TAG" \
+    --product teploy-cli --channel "$channel" --tag "$TAG" \
     --manifest "$dir/manifest.json" --ed25519-sig "$dir/manifest.ed25519.sig" \
     --mldsa65-sig "$dir/manifest.mldsa65.sig" --checksums "$dir/checksums.txt" \
     --emit-checksums "$dir" >/dev/null

@@ -22,7 +22,10 @@ const (
 	ManifestSchema  = "teploy-cli-manifest/v1"
 	ManifestContext = "teploy-cli-manifest-v1"
 	Product         = "teploy-cli"
-	Channel         = "staging"
+	// Channel is the staging channel; tags are staging-vVERSION.
+	Channel = "staging"
+	// ChannelStable is the production channel; tags are vVERSION.
+	ChannelStable   = "stable"
 	maxMetadataSize = 64 << 10
 )
 
@@ -78,6 +81,20 @@ var (
 	mldsa65OID = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
 )
 
+// TagPrefix maps a channel to its immutable release tag prefix.
+func TagPrefix(channel string) (string, bool) {
+	switch channel {
+	case Channel:
+		return "staging-v", true
+	case ChannelStable:
+		return "v", true
+	}
+	return "", false
+}
+
+// Channel reports the channel this root authorises.
+func (r *Root) Channel() string { return r.bundle.Channel }
+
 func Digest(data []byte) string {
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])
@@ -125,11 +142,11 @@ func decodeMLDSASPKI(der []byte) (*mldsa65.PublicKey, error) {
 func ParseRoot(data []byte) (*Root, error) {
 	root := &Root{}
 	if err := decodeCanonical(data, &root.bundle); err != nil {
-		return nil, fmt.Errorf("invalid staging root: %w", err)
+		return nil, fmt.Errorf("invalid release root: %w", err)
 	}
 	b := root.bundle
-	if b.Product != Product || b.Channel != Channel || b.RootEpoch == 0 {
-		return nil, errors.New("unsupported staging root")
+	if _, ok := TagPrefix(b.Channel); b.Product != Product || !ok || b.RootEpoch == 0 {
+		return nil, errors.New("unsupported release root")
 	}
 	seen := make(map[string]bool)
 	for _, entry := range b.Keys {
@@ -170,7 +187,7 @@ func ParseRoot(data []byte) (*Root, error) {
 		}
 	}
 	if root.ed == nil || root.pq == nil {
-		return nil, errors.New("staging root requires both active keys")
+		return nil, errors.New("release root requires both active keys")
 	}
 	return root, nil
 }
@@ -183,7 +200,11 @@ func utcSecond(s string) (time.Time, error) {
 	return t, nil
 }
 
-func (m Manifest) checkFreshness(now time.Time) error {
+// checkFreshness enforces the publication window. allowExpired keeps every
+// check except expiry: the self-updater installs the latest release long
+// after its seven-day promotion window and relies on version ordering, not
+// expiry, against replay.
+func (m Manifest) checkFreshness(now time.Time, allowExpired bool) error {
 	issued, err := utcSecond(m.IssuedAt)
 	if err != nil {
 		return err
@@ -192,8 +213,8 @@ func (m Manifest) checkFreshness(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if !expires.After(issued) || !expires.After(now) || issued.After(now.Add(5*time.Minute)) || expires.Sub(issued) > 7*24*time.Hour {
-		return errors.New("staging manifest violates freshness policy")
+	if !expires.After(issued) || (!allowExpired && !expires.After(now)) || issued.After(now.Add(5*time.Minute)) || expires.Sub(issued) > 7*24*time.Hour {
+		return errors.New("release manifest violates freshness policy")
 	}
 	return nil
 }
@@ -231,16 +252,21 @@ func targets() []Target {
 }
 
 func (r *Root) parseManifest(data []byte, tag string, now time.Time) (Manifest, error) {
+	return r.parseManifestPolicy(data, tag, now, false)
+}
+
+func (r *Root) parseManifestPolicy(data []byte, tag string, now time.Time, allowExpired bool) (Manifest, error) {
 	var m Manifest
 	if err := decodeCanonical(data, &m); err != nil {
 		return m, err
 	}
-	if m.Schema != ManifestSchema || m.Product != Product || m.Channel != Channel ||
+	prefix, _ := TagPrefix(r.bundle.Channel)
+	if m.Schema != ManifestSchema || m.Product != Product || m.Channel != r.bundle.Channel ||
 		m.Sequence == 0 || m.Signers != r.signers || !revisionPattern.MatchString(m.SourceRevision) ||
-		!validVersion(m.Version) || tag != "staging-v"+m.Version {
+		!validVersion(m.Version) || tag != prefix+m.Version {
 		return m, errors.New("invalid manifest scope, revision, sequence, version, or signers")
 	}
-	if err := m.checkFreshness(now); err != nil {
+	if err := m.checkFreshness(now, allowExpired); err != nil {
 		return m, err
 	}
 	expected := make(map[string]Target)
@@ -262,10 +288,21 @@ func (r *Root) parseManifest(data []byte, tag string, now time.Time) (Manifest, 
 }
 
 func (r *Root) VerifyManifest(raw, ed, pq []byte, product, channel, tag string, now time.Time) (Manifest, error) {
-	if product != Product || channel != Channel {
+	return r.verifyManifest(raw, ed, pq, product, channel, tag, now, false)
+}
+
+// VerifyInstalledUpdate verifies a stable release manifest for the
+// self-updater. Both signatures are always required; only the promotion
+// window's expiry is waived (see checkFreshness).
+func (r *Root) VerifyInstalledUpdate(raw, ed, pq []byte, tag string, now time.Time) (Manifest, error) {
+	return r.verifyManifest(raw, ed, pq, Product, ChannelStable, tag, now, true)
+}
+
+func (r *Root) verifyManifest(raw, ed, pq []byte, product, channel, tag string, now time.Time, allowExpired bool) (Manifest, error) {
+	if product != Product || channel != r.bundle.Channel {
 		return Manifest{}, errors.New("invalid expected product or channel")
 	}
-	m, err := r.parseManifest(raw, tag, now)
+	m, err := r.parseManifestPolicy(raw, tag, now, allowExpired)
 	if err != nil {
 		return m, err
 	}

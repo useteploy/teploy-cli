@@ -1,4 +1,4 @@
-# Staging CLI release signing
+# CLI release signing (staging and production)
 
 Staging publishes immutable version names such as `staging-v1.2.3-rc.1`. The
 manifest carries the version without the `staging-v` prefix. The separate
@@ -24,10 +24,15 @@ Provision the verifier and the exact root bytes out of band. Authenticate both
 using the provisioning record. Set `CLI_STAGING_ROOT_JSON` and
 `CLI_STAGING_ED25519_PKCS8_BASE64` in the protected `cli-staging-release`
 GitHub environment as a variable and secret, respectively. Limit the
-environment to the staging branch and require approval. Provide
-`CLI_STAGING_DISTRIBUTION_TOKEN` with write access to the staging distribution
-repositories. Provision their `staging` branches and protect production
-branches from that token. Keep the ML-DSA-65
+environment to the staging branch and require approval. Distribution
+credentials are two repository-scoped deploy keys with write access,
+`CLI_STAGING_TAP_DEPLOY_KEY` (useteploy/homebrew-tap) and
+`CLI_STAGING_BUCKET_DEPLOY_KEY` (useteploy/scoop-bucket), in the same
+environment. GitHub refuses one deploy key on two repositories, and a personal
+token cannot be kept off production branches, so each repository has a
+`protect-main` ruleset (restrict updates, deletions and force pushes on `main`,
+bypass for repository admins only) that rejects the deploy keys on `main`.
+Provision the `staging` branches. `CLI_STAGING_DISTRIBUTION_TOKEN` is not used. Keep the ML-DSA-65
 seed offline. Root rotation requires independently provisioning the new root
 with an increased epoch before verifying a release signed by its keys.
 
@@ -92,4 +97,49 @@ For rendering, use `--emit-checksums ARTIFACT_DIR` in place of `--archive`
 and supply `--checksums`. The renderer invokes the verifier itself so the
 digest stream is authenticated before either destination is written.
 `scripts/test-release-signing.sh` runs local acceptance with ephemeral fixture
-keys, six cross-compiled fixture executables, Ruby, Python and OpenSSL 3.5+.
+keys, six cross-compiled fixture executables, Ruby, Python, jq and OpenSSL 3.5+.
+
+## Production (stable channel)
+
+Production `vX.Y.Z` releases use the same manifest, signatures and checks
+with channel `stable`. The stable root (epoch 1) is embedded in the client at
+`internal/releasesign/roots/stable.json` and must equal the
+`CLI_ROOT_JSON` variable of the protected `cli-release` environment, which
+also holds the publisher key `CLI_ED25519_PKCS8_BASE64`. The environment
+allows `v*` tags and `main` and requires owner approval. The ML-DSA-65
+co-signer seed is the same offline root key as staging; roots are
+channel-scoped and the signed manifest binds channel and tag, so a staging
+signature never verifies as stable.
+
+1. Update CHANGELOG.md, tag `vX.Y.Z` on reviewed `main` and push the tag to
+   Forgejo (see `_internal/RELEASING.md`). `release.yml` runs CI, waits for
+   environment approval, builds once, gates the exact archives and stages a
+   publisher-signed draft.
+2. Offline: `scripts/offline-cosign.sh vX.Y.Z stable-root.json offline.seed`
+   from a reviewed checkout, within seven days. It prints the promote command.
+3. Run that command (`gh workflow run release.yml --ref main -f tag=... -f
+   signature=...`) and approve the environment. Promote verifies both
+   signatures and every asset, publishes the release as latest, re-verifies
+   the published assets and renders Homebrew and Scoop from them.
+
+`teploy update` verifies the stable manifest against the embedded root and
+requires both signatures. The promotion window's expiry is waived for
+self-update (a release stays installable after seven days); version ordering
+prevents a replayed older release from downgrading. Rollout: v0.1.60 still
+installs a legacy release without `manifest.json` (checksum only, warned) so
+existing clients update through it; the next release sets
+`requireDualSignature` in `internal/cli/update.go` and refuses any release
+without a valid dual-signed manifest.
+
+Verify a production archive by hand:
+
+```sh
+teploy-verify --root internal/releasesign/roots/stable.json --product teploy-cli \
+  --channel stable --tag vX.Y.Z --manifest manifest.json \
+  --ed25519-sig manifest.ed25519.sig --mldsa65-sig manifest.mldsa65.sig \
+  --archive teploy_linux_amd64.tar.gz --checksums checksums.txt
+```
+
+`teploy-verify` enforces the seven-day promotion window; add
+`--allow-expired` (stable only) to apply `teploy update`'s policy to an older
+release.
