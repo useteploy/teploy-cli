@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -648,6 +649,9 @@ func verifyEventDetail(name, date string, res *backup.VerifyResult, elapsed time
 		detail["size_bytes"] = res.SizeBytes
 		detail["duration_ms"] = res.DurationMs
 		detail["encrypted"] = res.Encrypted
+		if res.Warning != "" {
+			detail["warning"] = res.Warning
+		}
 		if res.Database != "" {
 			detail["database"] = res.Database
 		}
@@ -726,7 +730,9 @@ func runAccessoryVerifyBackup(flags *Flags, appName, name, bucket, region, date,
 		}
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	// SIGTERM too (a supervisor or teploy-dash stopping it): cancelling ctx
+	// is what lets the verification remove its decrypted workspace.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	// --local runs on the server itself, exactly as `accessory backup --local`
@@ -801,6 +807,9 @@ func runAccessoryVerifyBackup(flags *Flags, appName, name, bucket, region, date,
 	} else if res.OK {
 		fmt.Printf("OK: %s/%s backup %s verified (%s, %s in %.1fs)\n",
 			appCfg.App, name, res.Date, res.Kind, res.Metric, float64(res.DurationMs)/1000)
+		if res.Warning != "" {
+			fmt.Printf("WARNING: %s\n", res.Warning)
+		}
 	} else {
 		fmt.Printf("FAILED: %s/%s backup %s did not verify: %s\n", appCfg.App, name, res.Date, res.Detail)
 	}

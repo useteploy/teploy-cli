@@ -20,6 +20,9 @@ var storeStubs = []ssh.MockCommand{
 	{Match: "{ ", Output: "abc  -\n"},
 	{Match: "printf '%s\\n'", Output: ""},
 	{Match: "for p in /etc/teploy/age-key", Output: ""},
+	{Match: ": teploy-verify-sweep", Output: ""},
+	{Match: ": teploy-verify-prepare", Output: ""},
+	{Match: ": teploy-verify-cleanup", Output: ""},
 	{Match: "aws s3api head-object", Output: `{"ContentLength":4096,"Metadata":{"sha256":"abc"},"LastModified":"` + time.Now().UTC().Format(time.RFC3339) + `"}`},
 }
 

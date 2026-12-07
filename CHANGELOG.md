@@ -4,6 +4,23 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+
+- `accessory verify-backup` no longer leaves decrypted backups on disk. A
+  generic volume archive is now verified streamed (download | age -d | gunzip |
+  tar -t, stored checksum computed on the way through), so its plaintext never
+  lands in `/var/tmp` (it used to be fully extracted: 25 GB for a MinIO
+  volume). The workspace other engines still need is 0700, removed on success,
+  failure, deadline and SIGINT/SIGTERM (server processes still working in it
+  are killed first), and a detached server-side reaper removes it and the
+  scratch container after the deadline even if the CLI is SIGKILLed. Each
+  verification, and `backup run --all`, sweeps `teploy-verify.*` workspaces
+  past their expiry (or older than 6h without one) that no process uses.
+- A database whose dump holds no tables (an empty default or CI database with
+  its own series) verifies with a `warning` instead of failing with "restored
+  database has zero tables". A dump that defines tables the restore lost still
+  fails.
+
 ## [0.1.60] - 2026-12-05
 
 ### Security

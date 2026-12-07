@@ -190,9 +190,7 @@ func TestVerifyBackup_VolumeArchive(t *testing.T) {
 		ssh.MockCommand{Match: "which aws", Output: "/usr/bin/aws\n"},
 		ssh.MockCommand{Match: "docker inspect -f '{{.Config.Image}}'", Output: "some/custom-thing:1\n"},
 		ssh.MockCommand{Match: "docker inspect -f '{{range .Config.Env}}", Output: "\n"},
-		ssh.MockCommand{Match: "aws s3 cp", Output: "done\n"},
-		ssh.MockCommand{Match: "mkdir -p", Output: "12\n"},
-		ssh.MockCommand{Match: "if [", Output: ""},
+		ssh.MockCommand{Match: ": teploy-verify-stream", Output: "files=12\nsha256=abc\n"},
 	)
 	client := NewClient(mock, &bytes.Buffer{})
 	res, err := client.VerifyBackup(context.Background(), "myapp", "thing", "20260710-040000", S3Config{Bucket: "b", Region: "us-east-1"})
@@ -201,6 +199,25 @@ func TestVerifyBackup_VolumeArchive(t *testing.T) {
 	}
 	if !res.OK || res.Kind != "volume" || res.Metric != "files=12" {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+	// Order: sweep stale workspaces, make this one (0700 + reaper), stream
+	// the archive (never extracted, never downloaded to a file), clean up.
+	var order []string
+	for _, call := range mock.Calls {
+		for _, step := range []string{": teploy-verify-sweep", "umask 077; mktemp -d", ": teploy-verify-prepare", ": teploy-verify-stream", ": teploy-verify-cleanup"} {
+			if strings.HasPrefix(call, step) {
+				order = append(order, step)
+			}
+		}
+		if strings.Contains(call, "tar -xzf") || strings.HasPrefix(call, "aws s3 cp") {
+			t.Errorf("a volume verify must not write the archive or its plaintext to disk: %s", call)
+		}
+		if strings.HasPrefix(call, ": teploy-verify-prepare") && (!strings.Contains(call, `chmod 700 "$ws"`) || !strings.Contains(call, "setsid")) {
+			t.Errorf("workspace must be 0700 with a reaper: %s", call)
+		}
+	}
+	if strings.Join(order, "|") != ": teploy-verify-sweep|umask 077; mktemp -d|: teploy-verify-prepare|: teploy-verify-stream|: teploy-verify-cleanup" {
+		t.Fatalf("unexpected step order %v", order)
 	}
 }
 
