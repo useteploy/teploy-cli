@@ -808,11 +808,14 @@ func tmpGlobs(extra string, names ...string) string {
 // expiry protects a concurrent manual one. Never a killed restore's own files: those
 // can be the only copy of something.
 func (c *Client) CleanStaleWorkspaces(ctx context.Context) []string {
+	// Verification workspaces hold decrypted backups too; they are swept by
+	// their own rule (expiry, or 6h without one, and no process using them).
+	verify := c.SweepStaleVerifyWorkspaces(ctx)
 	out, err := c.exec.Run(ctx, cleanWorkspacesScript(tmpGlobs("", "teploy-backup.*", "teploy-dr-identity.*")))
 	if err != nil {
-		return nil
+		return verify
 	}
-	return splitLines(out)
+	return append(splitLines(out), verify...)
 }
 
 func cleanWorkspacesScript(globs string) string {

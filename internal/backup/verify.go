@@ -37,6 +37,9 @@ type VerifyResult struct {
 	DurationMs int64  `json:"duration_ms"`
 	OK         bool   `json:"ok"`
 	Detail     string `json:"detail,omitempty"`
+	// Warning is set on a passing verification with something worth saying,
+	// e.g. a database whose dump holds no tables (readable, restorable, empty).
+	Warning string `json:"warning,omitempty"`
 	// Encrypted says the verified object was age-encrypted, and was decrypted
 	// with this server's own identity.
 	Encrypted bool `json:"encrypted"`
@@ -164,6 +167,10 @@ func (c *Client) VerifyBackupDatabase(ctx context.Context, app, name, date, data
 		return nil, err
 	}
 	start := time.Now()
+	// Killed verifications' plaintext workspaces, before making another.
+	for _, d := range c.SweepStaleVerifyWorkspaces(ctx) {
+		fmt.Fprintf(c.out, "Removed stale verification workspace %s\n", d)
+	}
 
 	image, env, err := c.InspectAccessory(ctx, app, name)
 	if err != nil {
@@ -227,11 +234,17 @@ func (c *Client) VerifyBackupDatabase(ctx context.Context, app, name, date, data
 	if !strings.HasPrefix(workspace, verifyTmpDir()+"/teploy-verify.") || strings.ContainsAny(workspace, "\n\r") || path.Clean(workspace) != workspace {
 		return nil, fmt.Errorf("invalid verification workspace")
 	}
+	wsShell, err := verifyWorkspaceShell(workspace)
+	if err != nil {
+		return nil, err
+	}
 	tmpBase := workspace + "/backup"
+	// Runs on success, failure, deadline and cancellation (SIGINT/SIGTERM
+	// cancel ctx): the cleanup gets its own context.
 	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
-		_, cleanupErr := c.exec.Run(cleanupCtx, fmt.Sprintf("if [ \"$(docker inspect -f '{{index .Config.Labels \"teploy.verify.owner\"}}' %s 2>/dev/null)\" = %s ]; then docker rm -fv %s >/dev/null; fi; rm -rf -- %s", ssh.ShellQuote(scratch), ssh.ShellQuote(owner), ssh.ShellQuote(scratch), ssh.ShellQuote(workspace)))
+		_, cleanupErr := c.exec.Run(cleanupCtx, verifyCleanupScript(wsShell, scratch, owner, true))
 		if cleanupErr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("cleaning verification scratch: %w", cleanupErr))
 			if retResult != nil {
@@ -240,6 +253,11 @@ func (c *Client) VerifyBackupDatabase(ctx context.Context, app, name, date, data
 			}
 		}
 	}()
+	// If this process is killed outright, the server-side reaper still removes
+	// the workspace and scratch once the deadline has passed.
+	if _, err := c.exec.Run(ctx, prepareVerifyWorkspaceScript(wsShell, scratch, owner, c.backupDeadline())); err != nil {
+		return nil, fmt.Errorf("preparing the verification workspace: %w", err)
+	}
 	// The unique container name and owner label keep cleanup invocation-scoped.
 	env["TEPLOY_VERIFY_OWNER"] = owner
 
@@ -296,7 +314,7 @@ func (c *Client) VerifyBackupDatabase(ctx context.Context, app, name, date, data
 		err = c.verifyNucleus(ctx, res, app, name, image, env, s3, scratch, tmpBase)
 	case EngineGeneric:
 		res.Kind = "volume"
-		err = c.verifyVolume(ctx, res, app, name, s3, tmpBase)
+		err = c.verifyVolume(ctx, res, s3, workspace)
 	default:
 		res.Kind = det.Engine
 		err = fmt.Errorf("engine %q has no verification method", det.Engine)
@@ -316,6 +334,9 @@ func (c *Client) VerifyBackupDatabase(ctx context.Context, app, name, date, data
 		return res, nil
 	}
 	res.OK = true
+	if res.Warning != "" {
+		res.Detail = res.Warning
+	}
 	return res, nil
 }
 
@@ -444,7 +465,18 @@ func (c *Client) verifyPostgres(ctx context.Context, res *VerifyResult, app, nam
 	n, _ := strconv.Atoi(strings.TrimSpace(out))
 	res.Metric = fmt.Sprintf("tables=%d", n)
 	if n == 0 {
-		return fmt.Errorf("restored database has zero tables")
+		// An empty database (the default `postgres`, a CI scratch database)
+		// dumps and restores to nothing: that is a warning, not a failed
+		// backup. Only a dump that defines tables the restore lost fails.
+		inDump, err := c.pgDumpTableCount(ctx, sup, dump, ext)
+		if err != nil {
+			return fmt.Errorf("restored database has zero tables, and reading the dump's contents failed: %w", err)
+		}
+		if inDump > 0 {
+			return fmt.Errorf("restored database has zero tables, but the dump defines %d", inDump)
+		}
+		res.Metric = "tables=0 (empty dump)"
+		res.Warning = emptyDumpWarning(db)
 	}
 	return nil
 }
@@ -497,7 +529,15 @@ func (c *Client) verifyMySQL(ctx context.Context, res *VerifyResult, app, name, 
 	n, _ := strconv.Atoi(strings.TrimSpace(out))
 	res.Metric = fmt.Sprintf("tables=%d", n)
 	if n == 0 {
-		return fmt.Errorf("restored database has zero tables")
+		cnt, err := c.exec.Run(ctx, "gunzip -c "+ssh.ShellQuote(dump)+" | grep -E '^CREATE TABLE ' | wc -l")
+		if err != nil {
+			return fmt.Errorf("restored database has zero tables, and reading the dump's contents failed: %w", err)
+		}
+		if inDump, _ := strconv.Atoi(strings.TrimSpace(cnt)); inDump > 0 {
+			return fmt.Errorf("restored database has zero tables, but the dump defines %d", inDump)
+		}
+		res.Metric = "tables=0 (empty dump)"
+		res.Warning = emptyDumpWarning(db)
 	}
 	return nil
 }
@@ -640,24 +680,20 @@ func (c *Client) verifyNucleus(ctx context.Context, res *VerifyResult, app, name
 	return nil
 }
 
-// verifyVolume checks a generic volume archive: integrity (a truncated or
-// corrupt tar fails extraction) and non-emptiness.
-func (c *Client) verifyVolume(ctx context.Context, res *VerifyResult, app, name string, s3 S3Config, tmpBase string) error {
-	dump := tmpBase + ".tar.gz"
-	if _, err := c.fetchVerifyObject(ctx, res, s3, func(string) string { return dump }, ".tar.gz"); err != nil {
+// verifyVolume checks a generic volume archive: integrity (download, decrypt,
+// gunzip and tar must all read it end to end, and the stored checksum must
+// match) and non-emptiness. All streamed: a volume archive's plaintext (tens of
+// GB for an object store) never lands on disk.
+func (c *Client) verifyVolume(ctx context.Context, res *VerifyResult, s3 S3Config, workspace string) error {
+	consumer := `{ tar -tvf -; echo $? > "$ws/rc.use"; cat >/dev/null; } | awk '/^-/ {n++} END {print "files=" n+0}'`
+	vals, err := c.streamVerifyObject(ctx, res, s3, workspace, consumer, ".tar.gz")
+	if err != nil {
 		return err
 	}
-	extractDir := tmpBase + ".d"
-	out, err := c.exec.Run(ctx, fmt.Sprintf(
-		"mkdir -p %s && tar -xzf %s -C %s && find %s -type f | wc -l",
-		ssh.ShellQuote(extractDir), ssh.ShellQuote(dump), ssh.ShellQuote(extractDir), ssh.ShellQuote(extractDir)))
-	if err != nil {
-		return fmt.Errorf("archive extract failed: %w", err)
-	}
-	n, _ := strconv.Atoi(strings.TrimSpace(out))
+	n, _ := strconv.Atoi(vals["files"])
 	res.Metric = fmt.Sprintf("files=%d", n)
 	if n == 0 {
-		return fmt.Errorf("archive extracted but contains zero files")
+		return fmt.Errorf("archive is readable but contains zero files")
 	}
 	return nil
 }
