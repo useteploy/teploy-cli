@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/useteploy/teploy/internal/accessories"
+	"github.com/useteploy/teploy/internal/config"
 	"github.com/useteploy/teploy/internal/docker"
 	"github.com/useteploy/teploy/internal/secret"
 	"github.com/useteploy/teploy/internal/ssh"
+	"github.com/useteploy/teploy/internal/state"
 )
 
 // Age-store keys for the material Teploy manages on behalf of OpenBao.
@@ -24,7 +26,6 @@ const (
 	defaultAccessory = "openbao"
 	defaultImage     = "openbao/openbao:latest"
 	kvMount          = "secret"
-	containerAPIAddr = "http://127.0.0.1:8200"
 )
 
 // Client drives the OpenBao lifecycle on a server via SSH.
@@ -86,35 +87,73 @@ type Status struct {
 // uninitialized) init + persist root/recovery + enable KV + enable audit.
 func (c *Client) Setup(ctx context.Context, opts SetupOptions) error {
 	opts.defaults()
-	container := accessories.ContainerName(opts.App, opts.Accessory)
+	if err := config.ValidateName(opts.App); err != nil {
+		return err
+	}
+	if err := config.ValidateIdentifier("accessory", opts.Accessory); err != nil {
+		return err
+	}
+	if _, err := c.exec.Run(ctx, "mkdir -p -- "+ssh.ShellQuote("/deployments/"+opts.App)); err != nil {
+		return fmt.Errorf("creating deployment directory: %w", err)
+	}
+	// Serialize provisioning so two Setup runs cannot mint different CAs or
+	// publish files for the same container at the same time.
+	lock, err := state.AcquireLockFenced(ctx, c.exec, opts.App)
+	if err != nil {
+		return err
+	}
+	defer state.ReleaseLockFenced(c.exec, lock, opts.App)
+	lock.StartRenewal(c.exec)
 
-	// 1. Resolve the seal (shared across nodes in HA). Default = static-env-key:
-	// Teploy generates + manages the key; awskms/transit come from opts.
+	container := accessories.ContainerName(opts.App, opts.Accessory)
+	dir := accessoryDir(opts.App, opts.Accessory)
+	mode, err := c.listenerMode(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if mode == listenerAbsent {
+		filters := " --filter " + ssh.ShellQuote("label=teploy.app="+opts.App) + " --filter " + ssh.ShellQuote("label=teploy.accessory="+opts.Accessory)
+		existing, err := c.exec.Run(ctx, "docker container ls --all --quiet"+filters)
+		if err != nil {
+			return fmt.Errorf("checking for an existing OpenBao container: %w", err)
+		}
+		if existing != "" {
+			return fmt.Errorf("OpenBao containers for %s exist but the primary config is missing; restore the config before running Setup", container)
+		}
+	}
+	var ca *CA
+	if mode == listenerHTTP {
+		fmt.Fprintln(c.out, TLSMigrationHint)
+	} else {
+		ca, err = c.ensureCA(ctx, opts, dir, mode)
+		if err != nil {
+			return err
+		}
+	}
+
+	// All HA nodes share the same seal and CA.
 	seal, sealEnv, err := c.resolveSeal(ctx, opts)
 	if err != nil {
 		return err
 	}
 
-	// 2-3. Provision the node(s). HA (Replicas>1) is a Raft quorum; the primary
-	// node keeps the base container name so all downstream ops target it.
 	if opts.Replicas > 1 {
-		if err := c.provisionHANodes(ctx, opts, seal, sealEnv); err != nil {
+		if err := c.provisionHANodes(ctx, opts, seal, sealEnv, ca); err != nil {
 			return err
 		}
 	} else {
-		cfg := RenderServerConfig(ServerConfig{
+		conf := ServerConfig{
 			StoragePath:   "/openbao/data",
 			ListenAddr:    "0.0.0.0:8200",
-			TLSDisable:    true, // reachable only on the private teploy network
+			TLSDisable:    true,
 			APIAddr:       "http://0.0.0.0:8200",
 			Seal:          seal,
 			AuditFilePath: "/openbao/data/audit.log",
-		})
-		confPath := fmt.Sprintf("/deployments/%s/accessories/%s/config.hcl", opts.App, opts.Accessory)
-		if err := c.exec.Upload(ctx, strings.NewReader(cfg), confPath, "0644"); err != nil {
-			return fmt.Errorf("uploading openbao config: %w", err)
 		}
-		if err := c.ensureContainer(ctx, opts, container, confPath, sealEnv); err != nil {
+		if ca != nil {
+			conf.enableTLS("https://" + container + ":8200")
+		}
+		if err := c.provisionNode(ctx, opts, container, dir+"/config.hcl", conf, sealEnv, ca); err != nil {
 			return err
 		}
 	}
@@ -194,9 +233,32 @@ func (c *Client) ensureSecret(ctx context.Context, app, key string, gen func() (
 	return v, nil
 }
 
-func (c *Client) ensureContainer(ctx context.Context, opts SetupOptions, container, confPath string, sealEnv map[string]string) error {
-	// Idempotent: skip if already running.
+func (c *Client) provisionNode(ctx context.Context, opts SetupOptions, container, confPath string, conf ServerConfig, sealEnv map[string]string, ca *CA) error {
+	dir := accessoryDir(opts.App, opts.Accessory)
+	var tlsMounts string
+	if ca != nil {
+		tlsDir := dir + "/tls-" + container
+		if err := c.ensureNodeCertificate(ctx, opts.Image, tlsDir, container, *ca); err != nil {
+			return fmt.Errorf("preparing TLS for %s: %w", container, err)
+		}
+		tlsMounts = " --env TEPLOY_OPENBAO_TLS=1 -v " + ssh.ShellQuote(tlsDir) + ":" + listenerTLSDir + ":ro" +
+			" -v " + ssh.ShellQuote(dir+"/"+caFileName) + ":" + listenerCAFile + ":ro"
+	}
+	if err := c.exec.Upload(ctx, strings.NewReader(RenderServerConfig(conf)), confPath, "0644"); err != nil {
+		return fmt.Errorf("uploading openbao config: %w", err)
+	}
+	return c.ensureContainer(ctx, opts, container, confPath, sealEnv, tlsMounts)
+}
+
+func (c *Client) ensureContainer(ctx context.Context, opts SetupOptions, container, confPath string, sealEnv map[string]string, tlsMounts string) error {
 	if out, err := c.exec.Run(ctx, fmt.Sprintf("docker inspect -f '{{.State.Status}}' %s 2>/dev/null", ssh.ShellQuote(container))); err == nil && strings.TrimSpace(out) == "running" {
+		if tlsMounts != "" {
+			// Reload even on a retry after a certificate was published but the
+			// previous Setup stopped before signaling the server.
+			if _, err := c.exec.Run(ctx, "docker kill --signal HUP "+ssh.ShellQuote(container)); err != nil {
+				return fmt.Errorf("reloading openbao TLS certificate: %w", err)
+			}
+		}
 		return nil
 	}
 	if _, err := c.exec.Run(ctx, "docker network inspect teploy >/dev/null 2>&1 || docker network create teploy"); err != nil {
@@ -212,7 +274,7 @@ func (c *Client) ensureContainer(ctx context.Context, opts SetupOptions, contain
 	for k, v := range sealEnv {
 		fmt.Fprintf(&envBuf, "%s=%s\n", k, v)
 	}
-	envFile := fmt.Sprintf("/deployments/%s/accessories/%s/.seal-env", opts.App, opts.Accessory)
+	envFile := accessoryDir(opts.App, opts.Accessory) + "/.seal-env"
 	if err := c.exec.Upload(ctx, strings.NewReader(envBuf.String()), envFile, "0600"); err != nil {
 		return fmt.Errorf("writing seal env: %w", err)
 	}
@@ -240,7 +302,7 @@ func (c *Client) ensureContainer(ctx context.Context, opts SetupOptions, contain
 		"--label teploy.accessory=" + ssh.ShellQuote(opts.Accessory),
 		"--cap-add IPC_LOCK",
 		"--env-file " + ssh.ShellQuote(envFile),
-		"-v " + ssh.ShellQuote(confPath) + ":/openbao/config.hcl:ro",
+		"-v " + ssh.ShellQuote(confPath) + ":/openbao/config.hcl:ro" + tlsMounts,
 		"-v " + ssh.ShellQuote(dataVol) + ":/openbao/data",
 		"--log-opt max-size=10m",
 		ssh.ShellQuote(opts.Image),
@@ -262,48 +324,22 @@ func (c *Client) ensureContainer(ctx context.Context, opts SetupOptions, contain
 // callers scan for idempotency markers like "already in use"), matching
 // the previous error-text contract.
 func (c *Client) bao(ctx context.Context, container, token, args string) (string, error) {
-	inner := `IFS= read -r teploy_tok; export BAO_ADDR=` + containerAPIAddr
-	if token != "" {
-		inner += ` BAO_TOKEN="$teploy_tok"`
-	}
-	inner += `; exec bao ` + args
-	stdin := "\n"
-	if token != "" {
-		stdin = token + "\n"
-	}
-	out, err := c.docker.ExecInput(ctx, container, inner, strings.NewReader(stdin))
-	if err != nil {
-		if out == "" {
-			out = err.Error()
-		}
-		return out, err
-	}
-	return out, nil
+	return c.baoInput(ctx, container, token, args, "")
 }
 
-// baoInput runs a bao invocation whose own stdin payload follows the
-// token line on the same pipe: line 1 is the auth token (consumed by
-// the read in bao's inner shell), the remainder is payload — the JSON
-// object `bao kv put <path> -` reads. Both the token and the secret
-// values stay off every argv (C08).
+// baoInput streams the token on the first line and the command's own stdin
+// payload after it, keeping both out of argv.
 func (c *Client) baoInput(ctx context.Context, container, token, args, payload string) (string, error) {
-	inner := `IFS= read -r teploy_tok; export BAO_ADDR=` + containerAPIAddr
+	inner := baoClientEnv + `IFS= read -r teploy_tok`
 	if token != "" {
-		inner += ` BAO_TOKEN="$teploy_tok"`
+		inner += `; export BAO_TOKEN="$teploy_tok"`
 	}
 	inner += `; exec bao ` + args
-	stdin := "\n" + payload
-	if token != "" {
-		stdin = token + "\n" + payload
+	out, err := c.docker.ExecInput(ctx, container, inner, strings.NewReader(token+"\n"+payload))
+	if err != nil && out == "" {
+		out = err.Error()
 	}
-	out, err := c.docker.ExecInput(ctx, container, inner, strings.NewReader(stdin))
-	if err != nil {
-		if out == "" {
-			out = err.Error()
-		}
-		return out, err
-	}
-	return out, nil
+	return out, err
 }
 
 func (c *Client) status(ctx context.Context, container string) (*Status, error) {
@@ -311,7 +347,7 @@ func (c *Client) status(ctx context.Context, container string) (*Status, error) 
 	// JSON — append `|| true` so the exec succeeds and we keep stdout. A real
 	// failure (container down, API not yet listening) yields no JSON and the
 	// parse below fails, which waitReady treats as "not ready yet".
-	out, err := c.docker.Exec(ctx, container, "BAO_ADDR="+containerAPIAddr+" bao status -format=json || true")
+	out, err := c.docker.Exec(ctx, container, baoClientEnv+"bao status -format=json || true")
 	if err != nil {
 		return nil, err
 	}

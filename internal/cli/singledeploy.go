@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"time"
 
 	"github.com/useteploy/teploy/internal/accessories"
@@ -218,9 +219,8 @@ func (s *singleServerDeployer) deployApp(ctx context.Context, appCfg *config.App
 		}
 	}
 
-	// If the OpenBao Agent sidecar is enabled, (re)deploy it and mount the
-	// shared secrets volume into the app (both deploy paths must do this).
-	volumes, err = ensureSecretAgent(ctx, s.exec, appCfg, volumes)
+	// Configure the app's OpenBao connection and optional agent.
+	openBaoEnv, volumes, err := prepareOpenBao(ctx, s.exec, appCfg, volumes)
 	if err != nil {
 		return err
 	}
@@ -275,6 +275,8 @@ func (s *singleServerDeployer) deployApp(ctx context.Context, appCfg *config.App
 	if err != nil {
 		return err
 	}
+
+	maps.Copy(deploySecrets, openBaoEnv)
 
 	// Container env: teploy.yml's `env:` block, per-host tags (from
 	// servers.yml), and decrypted secrets, uploaded to a fresh env file

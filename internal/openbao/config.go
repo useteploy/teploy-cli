@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -46,7 +47,7 @@ type ServerConfig struct {
 	StoragePath string // container path for storage, e.g. /openbao/data
 	ListenAddr  string // e.g. 0.0.0.0:8200
 	ClusterAddr string // node's own cluster_addr, e.g. http://<node>:8201 (raft HA)
-	TLSDisable  bool   // true only for private-mesh/dev; production terminates TLS
+	TLSDisable  bool   // true for legacy HTTP listeners
 	TLSCertFile string // container path (when TLSDisable is false)
 	TLSKeyFile  string
 	APIAddr     string
@@ -65,6 +66,13 @@ type ServerConfig struct {
 	RetryJoinCACertFile string
 }
 
+func (c *ServerConfig) enableTLS(apiAddr string) {
+	c.TLSDisable = false
+	c.TLSCertFile = listenerTLSDir + "/current/server.crt"
+	c.TLSKeyFile = listenerTLSDir + "/current/server.key"
+	c.APIAddr = apiAddr
+}
+
 // RenderServerConfig produces the OpenBao config.hcl. disable_mlock is set
 // because containers rarely grant IPC_LOCK. Storage is single-node file by
 // default, or integrated Raft (HA quorum) when NodeID is set.
@@ -77,6 +85,9 @@ func RenderServerConfig(c ServerConfig) string {
 			fmt.Fprintf(&b, "  retry_join {\n    leader_api_addr = %q\n", peer)
 			if c.RetryJoinCACertFile != "" {
 				fmt.Fprintf(&b, "    leader_ca_cert_file = %q\n", c.RetryJoinCACertFile)
+				if addr, err := url.Parse(peer); err == nil && addr.Hostname() != "" {
+					fmt.Fprintf(&b, "    leader_tls_servername = %q\n", addr.Hostname())
+				}
 			}
 			b.WriteString("  }\n")
 		}
@@ -95,6 +106,7 @@ func RenderServerConfig(c ServerConfig) string {
 	} else {
 		fmt.Fprintf(&b, "  tls_cert_file = %q\n", c.TLSCertFile)
 		fmt.Fprintf(&b, "  tls_key_file  = %q\n", c.TLSKeyFile)
+		b.WriteString("  tls_min_version = \"tls13\"\n")
 	}
 	b.WriteString("}\n\n")
 
