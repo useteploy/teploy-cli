@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // SecretRefPrefix marks a teploy.yml env value that should be resolved from the
@@ -95,6 +96,12 @@ func (c *Client) InjectTLS(ctx context.Context, app, accessory string, volumes m
 	}
 	if caPath == "" {
 		return nil, volumes, nil
+	}
+	if accessory == "" {
+		accessory = defaultAccessory
+	}
+	for _, w := range c.leafExpiryWarnings(ctx, accessoryDir(app, accessory), time.Now()) {
+		fmt.Fprintf(c.out, "Warning: %s\n", w)
 	}
 	const caMountPath = "/vault/" + caFileName
 	if volumes == nil {

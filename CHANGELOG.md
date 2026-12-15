@@ -21,7 +21,8 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
   CA, whose signing key is stored with age. Setup renews node certificates
   within 30 days of expiry. Existing HTTP deployments keep their listener
   settings and display a migration hint. Leaf certificates are valid for one
-  year: re-run `teploy vault setup` to renew them.
+  year: re-run `teploy vault setup` to renew them; deploys warn when a node
+  certificate is within 30 days of expiry or missing.
 
 ### Changed
 
