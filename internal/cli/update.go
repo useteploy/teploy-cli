@@ -118,15 +118,10 @@ func runUpdate(ctx context.Context, currentVersion string, force bool) error {
 	}
 	fmt.Println("  Checksum verified")
 
-	signed, err := verifyReleaseSignatures(ctx, latest.TagName, assetName, archive, checksums, time.Now())
-	if err != nil {
+	if err := verifyReleaseSignatures(ctx, downloadBase, latest.TagName, assetName, archive, checksums, time.Now()); err != nil {
 		return fmt.Errorf("release signature verification failed — refusing to install: %w", err)
 	}
-	if signed {
-		fmt.Println("  Release signatures verified (Ed25519 + ML-DSA-65)")
-	} else {
-		fmt.Println("  Warning: legacy release without dual signatures; verified by checksum only")
-	}
+	fmt.Println("  Release signatures verified (Ed25519 + ML-DSA-65)")
 
 	// Extract the teploy binary from the archive.
 	binData, err := extractBinary(archive, ext, binName)
@@ -248,41 +243,30 @@ func downloadToBytes(ctx context.Context, url string) ([]byte, error) {
 // errAssetNotFound marks a release asset that does not exist (HTTP 404).
 var errAssetNotFound = errors.New("release asset not found")
 
-// requireDualSignature is the staged PQ rollout switch. Release N (v0.1.60)
-// verifies a dual-signed release whenever it carries manifest.json and
-// then requires BOTH the Ed25519 and the ML-DSA-65 signature, but still
-// installs a legacy release that has no manifest at all (checksum only),
-// so it can be rolled back to and older clients can update through it.
-// Release N+1 sets this to true: from then on a release without a valid
-// dual-signed manifest is refused.
-const requireDualSignature = false
-
 // verifyReleaseSignatures checks the release's dual-signed manifest
 // against the embedded stable root and binds the downloaded archive and
-// checksums.txt to it. It reports whether the release was dual-signed.
-// Once a manifest exists, a missing or invalid signature is fatal: there
-// is no single-signature acceptance path.
-func verifyReleaseSignatures(ctx context.Context, tag, assetName string, archive, checksums []byte, now time.Time) (bool, error) {
+// checksums.txt to it. Both the Ed25519 and the ML-DSA-65 signature are
+// required. v0.1.60 was the staged-rollout release that still installed
+// legacy checksum-only releases; since v0.1.62 a release without a valid
+// dual-signed manifest is refused (there is no single-signature path).
+func verifyReleaseSignatures(ctx context.Context, downloadBase, tag, assetName string, archive, checksums []byte, now time.Time) error {
 	base := fmt.Sprintf("%s/%s/", downloadBase, tag)
 	manifest, err := downloadToBytes(ctx, base+"manifest.json")
 	if errors.Is(err, errAssetNotFound) {
-		if requireDualSignature {
-			return false, errors.New("release has no dual-signed manifest")
-		}
-		return false, nil
+		return errors.New("release has no dual-signed manifest (legacy releases are no longer installed)")
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	edSig, err := downloadToBytes(ctx, base+"manifest.ed25519.sig")
 	if err != nil {
-		return false, fmt.Errorf("dual-signed release is missing its Ed25519 signature: %w", err)
+		return fmt.Errorf("dual-signed release is missing its Ed25519 signature: %w", err)
 	}
 	pqSig, err := downloadToBytes(ctx, base+"manifest.mldsa65.sig")
 	if err != nil {
-		return false, fmt.Errorf("dual-signed release is missing its ML-DSA-65 signature: %w", err)
+		return fmt.Errorf("dual-signed release is missing its ML-DSA-65 signature: %w", err)
 	}
-	return true, verifySignedRelease(manifest, edSig, pqSig, tag, assetName, archive, checksums, now)
+	return verifySignedRelease(manifest, edSig, pqSig, tag, assetName, archive, checksums, now)
 }
 
 func verifySignedRelease(manifest, edSig, pqSig []byte, tag, assetName string, archive, checksums []byte, now time.Time) error {

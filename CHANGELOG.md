@@ -4,6 +4,20 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Security
+
+- `teploy update` now requires a dual-signed release (Ed25519 + ML-DSA-65).
+  A release without `manifest.json`, or missing either signature, is refused
+  instead of installed with a checksum-only warning. This is the planned N+1
+  step of the post-quantum rollout; every client since v0.1.60 already
+  verifies both signatures on dual-signed releases.
+
+### Changed
+
+- The staging release rehearsal skips its Homebrew tap / Scoop bucket update
+  with a notice when `CLI_STAGING_DISTRIBUTION_TOKEN` is not set, instead of
+  failing after the release was published and verified.
+
 ### Fixed
 
 - `accessory verify-backup` no longer leaves decrypted backups on disk. A

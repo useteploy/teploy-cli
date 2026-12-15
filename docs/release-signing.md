@@ -124,11 +124,11 @@ signature never verifies as stable.
 `teploy update` verifies the stable manifest against the embedded root and
 requires both signatures. The promotion window's expiry is waived for
 self-update (a release stays installable after seven days); version ordering
-prevents a replayed older release from downgrading. Rollout: v0.1.60 still
-installs a legacy release without `manifest.json` (checksum only, warned) so
-existing clients update through it; the next release sets
-`requireDualSignature` in `internal/cli/update.go` and refuses any release
-without a valid dual-signed manifest.
+prevents a replayed older release from downgrading. Rollout: v0.1.60 and
+v0.1.61 still installed a legacy release without `manifest.json` (checksum
+only, warned) so existing clients could update through them. Since v0.1.62
+`teploy update` refuses any release without a valid dual-signed manifest:
+there is no checksum-only or single-signature path.
 
 Verify a production archive by hand:
 
