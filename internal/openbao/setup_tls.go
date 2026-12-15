@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/useteploy/teploy/internal/accessories"
@@ -191,4 +192,33 @@ func (c *Client) listenerAddress(ctx context.Context, app, accessory string) (ad
 		return "", "", fmt.Errorf("OpenBao CA certificate unavailable at %s; run Setup to restore it", caPath)
 	}
 	return "https://" + host, caPath, nil
+}
+
+// leafExpiryWarnings reports OpenBao node certificates under dir that expire
+// within renewBefore or cannot be read. Setup is the only place that renews
+// them, so deploys surface this before secrets stop resolving.
+func (c *Client) leafExpiryWarnings(ctx context.Context, dir string, now time.Time) []string {
+	out, err := c.exec.Run(ctx, "find "+ssh.ShellQuote(dir)+" -mindepth 1 -maxdepth 1 -type d -name 'tls-*'")
+	if err != nil {
+		return []string{fmt.Sprintf("could not list OpenBao node certificates in %s: %v", dir, err)}
+	}
+	var warns []string
+	for _, nodeDir := range strings.Fields(out) {
+		node := strings.TrimPrefix(nodeDir[strings.LastIndex(nodeDir, "/")+1:], "tls-")
+		certPEM, present, err := state.ReadRemoteFile(ctx, c.exec, nodeDir+"/current/server.crt")
+		if err != nil || !present {
+			warns = append(warns, fmt.Sprintf("OpenBao node %s has no readable TLS certificate; run 'teploy vault setup'", node))
+			continue
+		}
+		cert, err := parseCertPEM(certPEM)
+		if err != nil {
+			warns = append(warns, fmt.Sprintf("OpenBao node %s has an invalid TLS certificate; run 'teploy vault setup'", node))
+			continue
+		}
+		if left := cert.NotAfter.Sub(now); left < renewBefore {
+			warns = append(warns, fmt.Sprintf("OpenBao node %s TLS certificate expires %s (%d days); run 'teploy vault setup' to renew it",
+				node, cert.NotAfter.UTC().Format("2006-01-02"), int(left.Hours()/24)))
+		}
+	}
+	return warns
 }

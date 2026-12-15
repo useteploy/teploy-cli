@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/useteploy/teploy/internal/ssh"
 )
@@ -81,5 +82,32 @@ func TestInjectTLS(t *testing.T) {
 	}
 	if got := volumes[dir+"/"+caFileName]; got != "/vault/openbao-ca.pem:ro" {
 		t.Errorf("CA bind mount = %q", got)
+	}
+}
+
+func TestLeafExpiryWarnings(t *testing.T) {
+	dir := accessoryDir("myapp", defaultAccessory)
+	ca, err := GenerateCA("expiry test CA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _, err := ca.IssueServerCert([]string{"myapp-openbao", "localhost"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock := ssh.NewMockExecutor("h", ssh.MockCommand{Match: "find ", Output: dir + "/tls-myapp-openbao\n" + dir + "/tls-myapp-openbao-1\n"})
+	mock.Files[dir+"/tls-myapp-openbao/current/server.crt"] = leaf
+	client := NewClient(mock, &strings.Builder{})
+	ctx := context.Background()
+
+	// Fresh leaf: only the node without a certificate is reported.
+	warns := client.leafExpiryWarnings(ctx, dir, time.Now())
+	if len(warns) != 1 || !strings.Contains(warns[0], "myapp-openbao-1 has no readable TLS certificate") {
+		t.Fatalf("fresh leaf warnings = %q", warns)
+	}
+	// 25 days before expiry: the leaf is reported too.
+	warns = client.leafExpiryWarnings(ctx, dir, time.Now().AddDate(1, 0, -25))
+	if len(warns) != 2 || !strings.Contains(warns[0]+warns[1], "myapp-openbao TLS certificate expires") {
+		t.Fatalf("near-expiry warnings = %q", warns)
 	}
 }
