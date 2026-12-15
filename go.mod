@@ -2,6 +2,8 @@ module github.com/useteploy/teploy
 
 go 1.26.0
 
+toolchain go1.26.12
+
 require (
 	filippo.io/age v1.4.0
 	github.com/BurntSushi/toml v1.6.0

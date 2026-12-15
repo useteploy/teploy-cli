@@ -12,6 +12,10 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
   step of the post-quantum rollout; every client since v0.1.60 already
   verifies both signatures on dual-signed releases.
 
+- Releases build with Go 1.26.12 (`toolchain` in go.mod; the release
+  workflows read it through `go-version-file`), fixing net/http
+  GO-2026-7049/7051/7052. govulncheck is clean.
+
 ### Changed
 
 - The staging release rehearsal skips its Homebrew tap / Scoop bucket update
