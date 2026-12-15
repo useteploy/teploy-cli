@@ -4,6 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -80,5 +84,35 @@ func TestVerifySignedRelease_RejectsForeignOrPartialSignatures(t *testing.T) {
 		if err := verifySignedRelease(manifest, sigs[0], sigs[1], "v0.1.60", "teploy_linux_amd64.tar.gz", nil, nil, time.Now()); err == nil {
 			t.Fatalf("%s: accepted", name)
 		}
+	}
+}
+
+// TestVerifyReleaseSignatures_RefusesLegacyAndPartialReleases is the PQ N+1
+// gate: a release with no manifest (legacy, checksum only) or with only one
+// of the two signatures is refused instead of installed.
+func TestVerifyReleaseSignatures_RefusesLegacyAndPartialReleases(t *testing.T) {
+	cases := map[string]map[string]bool{
+		"legacy, no manifest":    {},
+		"manifest, no sigs":      {"manifest.json": true},
+		"manifest + ed25519":     {"manifest.json": true, "manifest.ed25519.sig": true},
+		"manifest + ml-dsa only": {"manifest.json": true, "manifest.mldsa65.sig": true},
+		"all present, bad sigs":  {"manifest.json": true, "manifest.ed25519.sig": true, "manifest.mldsa65.sig": true},
+	}
+	for name, present := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				file := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+				if !present[file] {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte("{}"))
+			}))
+			defer srv.Close()
+			err := verifyReleaseSignatures(context.Background(), srv.URL, "v9.9.9", "teploy_linux_amd64.tar.gz", []byte("a"), []byte("c"), time.Now())
+			if err == nil {
+				t.Fatal("expected the release to be refused")
+			}
+		})
 	}
 }

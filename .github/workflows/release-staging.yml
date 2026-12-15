@@ -32,6 +32,10 @@ jobs:
     env:
       TAG: ${{ inputs.tag }}
       GH_TOKEN: ${{ github.token }}
+      # The staging tap/bucket rehearsal needs a fine-grained PAT. Without it
+      # the release itself is still published and verified; only the
+      # distribution update is skipped (with a notice), instead of failing.
+      HAS_DIST_TOKEN: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN != '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -110,8 +114,11 @@ jobs:
       - name: Download and verify the published release
         if: inputs.phase == 'promote'
         run: bash scripts/verify-staging-release.sh published
+      - name: Note skipped staging distribution
+        if: inputs.phase == 'promote' && env.HAS_DIST_TOKEN != 'true'
+        run: echo "::notice::CLI_STAGING_DISTRIBUTION_TOKEN is not set; skipping the staging Homebrew tap and Scoop bucket update."
       - name: Check out the staging Homebrew tap
-        if: inputs.phase == 'promote'
+        if: inputs.phase == 'promote' && env.HAS_DIST_TOKEN == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: useteploy/homebrew-tap
@@ -119,7 +126,7 @@ jobs:
           token: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN }}
           path: distribution/homebrew-tap
       - name: Check out the staging Scoop bucket
-        if: inputs.phase == 'promote'
+        if: inputs.phase == 'promote' && env.HAS_DIST_TOKEN == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: useteploy/scoop-bucket
@@ -127,7 +134,7 @@ jobs:
           token: ${{ secrets.CLI_STAGING_DISTRIBUTION_TOKEN }}
           path: distribution/scoop-bucket
       - name: Render, validate and update staging distribution
-        if: inputs.phase == 'promote'
+        if: inputs.phase == 'promote' && env.HAS_DIST_TOKEN == 'true'
         run: |
           python3 scripts/render-distribution.py --verifier "$RUNNER_TEMP/teploy-verify" \
             --root "$RUNNER_TEMP/root.json" --tag "$TAG" --artifacts "$RUNNER_TEMP/published" \
