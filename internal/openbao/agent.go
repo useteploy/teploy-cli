@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/useteploy/teploy/internal/accessories"
 	"github.com/useteploy/teploy/internal/ssh"
 )
 
@@ -26,6 +25,7 @@ type AgentTemplate struct {
 // AgentConfig is the input to the agent HCL.
 type AgentConfig struct {
 	VaultAddr    string
+	CACert       string
 	RoleIDPath   string
 	SecretIDPath string
 	TokenSink    string
@@ -38,7 +38,11 @@ type AgentConfig struct {
 // the app doing anything but re-reading the file.
 func RenderAgentConfig(c AgentConfig) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "vault {\n  address = %q\n}\n\n", c.VaultAddr)
+	fmt.Fprintf(&b, "vault {\n  address = %q\n", c.VaultAddr)
+	if c.CACert != "" {
+		fmt.Fprintf(&b, "  ca_cert = %q\n", c.CACert)
+	}
+	b.WriteString("}\n\n")
 	b.WriteString("auto_auth {\n")
 	b.WriteString("  method \"approle\" {\n")
 	b.WriteString("    config = {\n")
@@ -81,7 +85,15 @@ func (c *Client) DeployAgent(ctx context.Context, app, accessory string, templat
 		return fmt.Errorf("no AppRole secret_id for %q — run 'teploy vault setup' first", app)
 	}
 
-	baoContainer := accessories.ContainerName(app, accessory)
+	address, caPath, err := c.listenerAddress(ctx, app, accessory)
+	if err != nil {
+		return err
+	}
+	var caCert, caMount string
+	if caPath != "" {
+		caCert = listenerCAFile
+		caMount = " -v " + ssh.ShellQuote(caPath) + ":" + caCert + ":ro"
+	}
 	agentContainer := app + "-vault-agent"
 	dir := fmt.Sprintf("/deployments/%s/accessories/vault-agent", app)
 
@@ -97,7 +109,8 @@ func (c *Client) DeployAgent(ctx context.Context, app, accessory string, templat
 		return fmt.Errorf("writing secret_id: %w", err)
 	}
 	agentCfg := RenderAgentConfig(AgentConfig{
-		VaultAddr:    "http://" + baoContainer + ":8200",
+		VaultAddr:    address,
+		CACert:       caCert,
 		RoleIDPath:   "/agent/role_id",
 		SecretIDPath: "/agent/secret_id",
 		TokenSink:    AgentMountPath + "/.vault-token",
@@ -141,7 +154,7 @@ func (c *Client) DeployAgent(ctx context.Context, app, accessory string, templat
 		"--label teploy.app=" + ssh.ShellQuote(app),
 		"--label teploy.role=accessory",
 		"--label teploy.accessory=vault-agent",
-		"-v " + ssh.ShellQuote(cfgVol) + ":/agent",
+		"-v " + ssh.ShellQuote(cfgVol) + ":/agent" + caMount,
 		"-v " + ssh.ShellQuote(vol) + ":" + AgentMountPath,
 		"--log-opt max-size=10m",
 		ssh.ShellQuote(image),

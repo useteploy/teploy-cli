@@ -1,8 +1,11 @@
 package openbao
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/useteploy/teploy/internal/ssh"
 )
 
 func TestRenderAgentConfig(t *testing.T) {
@@ -67,4 +70,36 @@ func TestSecretsVolumeAndMount(t *testing.T) {
 	if AgentMountPath != "/vault/secrets" {
 		t.Errorf("unexpected mount path: %s", AgentMountPath)
 	}
+}
+
+func TestDeployAgentTLS(t *testing.T) {
+	ctx := context.Background()
+	const app, accessory = "myapp", "vault"
+	dir := accessoryDir(app, accessory)
+	mock := ssh.NewMockExecutor("h",
+		ssh.MockCommand{Match: "if [ ! -e '/deployments/myapp/secrets/VAULT_ROLE_ID.age'", Output: "present"},
+		ssh.MockCommand{Match: "if [ ! -e '/deployments/myapp/secrets/VAULT_SECRET_ID.age'", Output: "present"},
+		ssh.MockCommand{Match: "age -d", Output: "fixture-credential"},
+		ssh.MockCommand{Match: "docker volume create "},
+		ssh.MockCommand{Match: "docker run --rm "},
+		ssh.MockCommand{Match: "docker rm -f "},
+		ssh.MockCommand{Match: "docker run --detach "},
+	)
+	ca, err := GenerateCA("agent test CA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.Files[dir+"/config-0.hcl"] = []byte(`listener "tcp" { tls_cert_file = "/openbao/tls/current/server.crt" }`)
+	mock.Files[dir+"/"+caFileName] = ca.CertPEM
+	c := NewClient(mock, &strings.Builder{})
+	if err := c.DeployAgent(ctx, app, accessory, nil); err != nil {
+		t.Fatal(err)
+	}
+	config := string(mock.Files["/deployments/myapp/accessories/vault-agent/agent.hcl"])
+	for _, want := range []string{`address = "https://myapp-vault:8200"`, `ca_cert = "/openbao/openbao-ca.pem"`} {
+		if !strings.Contains(config, want) {
+			t.Errorf("agent config missing %q", want)
+		}
+	}
+	assertMockCall(t, mock, "-v "+ssh.ShellQuote(dir+"/"+caFileName)+":"+listenerCAFile+":ro")
 }

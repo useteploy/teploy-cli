@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/useteploy/teploy/internal/events"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -797,12 +798,12 @@ func deployBuiltImageFenced(ctx context.Context, executor ssh.Executor, appCfg *
 		}
 	}
 
-	// 10-secret. If the OpenBao Agent sidecar is enabled, (re)deploy it and mount
-	// the shared secrets volume into the app.
-	volumes, err = ensureSecretAgent(ctx, executor, appCfg, volumes)
+	// 10-secret. Configure the app's OpenBao connection and optional agent.
+	openBaoEnv, volumes, err := prepareOpenBao(ctx, executor, appCfg, volumes)
 	if err != nil {
 		return err
 	}
+	maps.Copy(deploySecrets, openBaoEnv)
 
 	// 10a. Detect any existing container whose volume mount source doesn't match
 	// what teploy resolved above. Without this check, redeploying an app that

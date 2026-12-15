@@ -38,10 +38,14 @@ var managementSecretKeys = map[string]bool{
 	"VAULT_SEAL_KEY_ID":   true,
 }
 
+// OpenBaoCAKeyPrefix reserves an age-store key per OpenBao accessory for the
+// CA record containing its signing key and certificate.
+const OpenBaoCAKeyPrefix = "VAULT_TLS_CA."
+
 // IsManagementKey reports whether key is Teploy vault administration
 // material rather than an application secret.
 func IsManagementKey(key string) bool {
-	return managementSecretKeys[key]
+	return managementSecretKeys[key] || strings.HasPrefix(key, OpenBaoCAKeyPrefix)
 }
 
 // validSecretKey constrains secret keys to a grammar that is safe as a path

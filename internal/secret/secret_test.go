@@ -214,7 +214,7 @@ func TestDecryptAll_ExcludesManagementSecrets(t *testing.T) {
 		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "legacy"},
 		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "legacy"},
 		ssh.MockCommand{Match: "if [ ! -e ", Output: "present"},
-		ssh.MockCommand{Match: "find", Output: "API_TOKEN.age\nVAULT_ROOT_TOKEN.age\nVAULT_RECOVERY_KEYS.age\nVAULT_SEAL_KEY.age\nVAULT_SEAL_KEY_ID.age\n"},
+		ssh.MockCommand{Match: "find", Output: "API_TOKEN.age\nVAULT_ROOT_TOKEN.age\nVAULT_RECOVERY_KEYS.age\nVAULT_SEAL_KEY.age\nVAULT_SEAL_KEY_ID.age\nVAULT_TLS_CA.openbao.age\nVAULT_TLS_CA.custom-bao.age\n"},
 		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "legacy"},
 		ssh.MockCommand{Match: "if [ -r '/etc/teploy/age-key' ]", Output: "legacy"},
 		ssh.MockCommand{Match: "if [ ! -e ", Output: "present"},

@@ -16,6 +16,13 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
   workflows read it through `go-version-file`), fixing net/http
   GO-2026-7049/7051/7052. govulncheck is clean.
 
+- New OpenBao deployments use TLS 1.3 for API requests and Raft joins. The
+  OpenBao CLI, agent sidecar, and app containers trust the accessory's internal
+  CA, whose signing key is stored with age. Setup renews node certificates
+  within 30 days of expiry. Existing HTTP deployments keep their listener
+  settings and display a migration hint. Leaf certificates are valid for one
+  year: re-run `teploy vault setup` to renew them.
+
 ### Changed
 
 - The staging release rehearsal skips its Homebrew tap / Scoop bucket update

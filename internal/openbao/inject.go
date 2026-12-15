@@ -85,3 +85,21 @@ func (c *Client) ResolveEnvRefs(ctx context.Context, app, accessory string, env 
 	}
 	return out, nil
 }
+
+// InjectTLS gives the workload a verified OpenBao endpoint and the public CA
+// via a read-only bind mount. Legacy HTTP deployments have no TLS settings.
+func (c *Client) InjectTLS(ctx context.Context, app, accessory string, volumes map[string]string) (map[string]string, map[string]string, error) {
+	address, caPath, err := c.listenerAddress(ctx, app, accessory)
+	if err != nil {
+		return nil, nil, err
+	}
+	if caPath == "" {
+		return nil, volumes, nil
+	}
+	const caMountPath = "/vault/" + caFileName
+	if volumes == nil {
+		volumes = make(map[string]string, 1)
+	}
+	volumes[caPath] = caMountPath + ":ro"
+	return map[string]string{"VAULT_ADDR": address, "VAULT_CACERT": caMountPath}, volumes, nil
+}

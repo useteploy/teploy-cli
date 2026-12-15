@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/useteploy/teploy/internal/accessories"
-	"github.com/useteploy/teploy/internal/ssh"
 )
 
 // resolveSeal computes the SealSpec + credential env for a setup. Default
@@ -51,7 +49,7 @@ func haNodeName(app, accessory string, i int) string {
 // node gets a raft config with its own node_id + cluster_addr and retry_join
 // entries for every peer, so followers auto-join the leader once it's
 // initialized. All nodes share the seal, so each auto-unseals on boot.
-func (c *Client) provisionHANodes(ctx context.Context, opts SetupOptions, seal SealSpec, sealEnv map[string]string) error {
+func (c *Client) provisionHANodes(ctx context.Context, opts SetupOptions, seal SealSpec, sealEnv map[string]string, ca *CA) error {
 	n := opts.Replicas
 	names := make([]string, n)
 	for i := 0; i < n; i++ {
@@ -59,32 +57,35 @@ func (c *Client) provisionHANodes(ctx context.Context, opts SetupOptions, seal S
 	}
 	fmt.Fprintf(c.out, "Provisioning %d-node OpenBao Raft cluster...\n", n)
 
-	for i := 0; i < n; i++ {
-		self := names[i]
+	scheme := "http://"
+	if ca != nil {
+		scheme = "https://"
+	}
+	dir := accessoryDir(opts.App, opts.Accessory)
+	for i, self := range names {
 		var retry []string
 		for j := 0; j < n; j++ {
 			if j != i {
-				retry = append(retry, "http://"+names[j]+":8200")
+				retry = append(retry, scheme+names[j]+":8200")
 			}
 		}
-		cfg := RenderServerConfig(ServerConfig{
+		cfg := ServerConfig{
 			StoragePath:   "/openbao/data",
 			ListenAddr:    "0.0.0.0:8200",
-			ClusterAddr:   "http://" + self + ":8201",
+			ClusterAddr:   scheme + self + ":8201",
 			TLSDisable:    true,
-			APIAddr:       "http://" + self + ":8200",
+			APIAddr:       scheme + self + ":8200",
 			Seal:          seal,
 			AuditFilePath: "/openbao/data/audit.log",
 			NodeID:        self,
 			RetryJoin:     retry,
-		})
-		confPath := fmt.Sprintf("/deployments/%s/accessories/%s/config-%d.hcl", opts.App, opts.Accessory, i)
-		if err := c.exec.Upload(ctx, strings.NewReader(cfg), confPath, "0644"); err != nil {
-			return fmt.Errorf("uploading node %d config: %w", i, err)
 		}
-		nodeOpts := opts
-		nodeOpts.Accessory = opts.Accessory // container name computed below
-		if err := c.ensureNamedContainer(ctx, nodeOpts, self, confPath, sealEnv); err != nil {
+		if ca != nil {
+			cfg.enableTLS(cfg.APIAddr)
+			cfg.RetryJoinCACertFile = listenerCAFile
+		}
+		confPath := fmt.Sprintf("%s/config-%d.hcl", dir, i)
+		if err := c.provisionNode(ctx, opts, self, confPath, cfg, sealEnv, ca); err != nil {
 			return fmt.Errorf("starting node %s: %w", self, err)
 		}
 	}
@@ -160,54 +161,4 @@ func (c *Client) ListPeers(ctx context.Context, app, accessory string) ([]string
 		peers = append(peers, id)
 	}
 	return peers, nil
-}
-
-// ensureNamedContainer runs one OpenBao node with an explicit container name
-// (HA nodes), reusing the volume-chown + seal-env plumbing of ensureContainer.
-func (c *Client) ensureNamedContainer(ctx context.Context, opts SetupOptions, container, confPath string, sealEnv map[string]string) error {
-	if out, err := c.exec.Run(ctx, fmt.Sprintf("docker inspect -f '{{.State.Status}}' %s 2>/dev/null", ssh.ShellQuote(container))); err == nil && strings.TrimSpace(out) == "running" {
-		return nil
-	}
-	if _, err := c.exec.Run(ctx, "docker network inspect teploy >/dev/null 2>&1 || docker network create teploy"); err != nil {
-		return fmt.Errorf("ensuring teploy network: %w", err)
-	}
-	c.exec.Run(ctx, "docker rm -f "+ssh.ShellQuote(container)+" >/dev/null 2>&1 || true")
-
-	var envBuf strings.Builder
-	for k, v := range sealEnv {
-		fmt.Fprintf(&envBuf, "%s=%s\n", k, v)
-	}
-	envFile := fmt.Sprintf("/deployments/%s/accessories/%s/.seal-env", opts.App, opts.Accessory)
-	if err := c.exec.Upload(ctx, strings.NewReader(envBuf.String()), envFile, "0600"); err != nil {
-		return fmt.Errorf("writing seal env: %w", err)
-	}
-
-	dataVol := container + "-data"
-	if _, err := c.exec.Run(ctx, "docker volume create "+ssh.ShellQuote(dataVol)+" >/dev/null"); err != nil {
-		return fmt.Errorf("creating data volume: %w", err)
-	}
-	chown := "docker run --rm --user 0:0 --entrypoint chown -v " + ssh.ShellQuote(dataVol) + ":/openbao/data " + ssh.ShellQuote(opts.Image) + " -R 100:1000 /openbao/data"
-	if _, err := c.exec.Run(ctx, chown); err != nil {
-		return fmt.Errorf("preparing data volume: %w", err)
-	}
-	run := strings.Join([]string{
-		"docker run --detach --restart always",
-		"--name " + ssh.ShellQuote(container),
-		"--network teploy",
-		"--network-alias " + ssh.ShellQuote(container),
-		"--label teploy.app=" + ssh.ShellQuote(opts.App),
-		"--label teploy.role=accessory",
-		"--label teploy.accessory=" + ssh.ShellQuote(opts.Accessory),
-		"--cap-add IPC_LOCK",
-		"--env-file " + ssh.ShellQuote(envFile),
-		"-v " + ssh.ShellQuote(confPath) + ":/openbao/config.hcl:ro",
-		"-v " + ssh.ShellQuote(dataVol) + ":/openbao/data",
-		"--log-opt max-size=10m",
-		ssh.ShellQuote(opts.Image),
-		"server -config=/openbao/config.hcl",
-	}, " ")
-	if _, err := c.exec.Run(ctx, run); err != nil {
-		return fmt.Errorf("starting node container: %w", err)
-	}
-	return nil
 }

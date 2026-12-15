@@ -47,8 +47,10 @@ func TestRenderServerConfig_TLS(t *testing.T) {
 	if strings.Contains(got, "tls_disable") {
 		t.Errorf("TLS enabled config must not disable tls:\n%s", got)
 	}
-	if !strings.Contains(got, `tls_cert_file = "/c.pem"`) || !strings.Contains(got, `tls_key_file  = "/k.pem"`) {
-		t.Errorf("tls cert/key missing:\n%s", got)
+	for _, want := range []string{`tls_cert_file = "/c.pem"`, `tls_key_file  = "/k.pem"`, `tls_min_version = "tls13"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
 	}
 }
 

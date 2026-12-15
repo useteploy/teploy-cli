@@ -334,26 +334,28 @@ func mergeSecretVaultRefs(ctx context.Context, exec ssh.Executor, appCfg *config
 	return dst, nil
 }
 
-// ensureSecretAgent, when the app enables the OpenBao Agent sidecar
-// (secret.provider openbao + agent), , (re)deploys the agent and mounts the shared secrets
-// volume into the app so it can read /vault/secrets/db.env (auto-rotating
-// dynamic credentials). Returns the (possibly newly-allocated) volumes map. A
-// no-op when the agent is disabled.
-func ensureSecretAgent(ctx context.Context, exec ssh.Executor, appCfg *config.AppConfig, volumes map[string]string) (map[string]string, error) {
-	if !appCfg.Secret.Agent {
-		return volumes, nil
+// prepareOpenBao wires the app's OpenBao connection and optional agent
+// volume before the deploy records its environment and volume mounts.
+func prepareOpenBao(ctx context.Context, exec ssh.Executor, appCfg *config.AppConfig, volumes map[string]string) (map[string]string, map[string]string, error) {
+	if appCfg.Secret.Provider != "openbao" && !appCfg.Secret.Agent {
+		return nil, volumes, nil
 	}
 	client := openbao.NewClient(exec, os.Stderr)
-	if err := client.DeployAgent(ctx, appCfg.App, appCfg.Secret.Accessory, []openbao.AgentTemplate{openbao.DBEnvTemplate(appCfg.App)}); err != nil {
-		return nil, fmt.Errorf("deploying vault agent: %w", err)
+	env, volumes, err := client.InjectTLS(ctx, appCfg.App, appCfg.Secret.Accessory, volumes)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configuring app OpenBao TLS: %w", err)
 	}
-	if volumes == nil {
-		volumes = make(map[string]string, 1)
+	if appCfg.Secret.Agent {
+		templates := []openbao.AgentTemplate{openbao.DBEnvTemplate(appCfg.App)}
+		if err := client.DeployAgent(ctx, appCfg.App, appCfg.Secret.Accessory, templates); err != nil {
+			return nil, nil, fmt.Errorf("deploying vault agent: %w", err)
+		}
+		if volumes == nil {
+			volumes = make(map[string]string, 1)
+		}
+		volumes[openbao.SecretsVolume(appCfg.App)] = openbao.AgentMountPath + ":ro"
 	}
-	// Named volume shared with the agent; docker accepts a volume name as a
-	// mount source. Mounted read-only into the app — it only consumes secrets.
-	volumes[openbao.SecretsVolume(appCfg.App)] = openbao.AgentMountPath + ":ro"
-	return volumes, nil
+	return env, volumes, nil
 }
 
 // runOpenbaoKV loads the app, connects, and runs fn with a vault client.

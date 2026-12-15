@@ -1,23 +1,10 @@
 package openbao
 
-// Internal CA for OpenBao listener/Raft TLS (step 1 of the TLS migration).
-//
-// Design (not wired into Setup yet, so every deployment, new or existing,
-// renders exactly the config it did before):
-//   - Setup generates one internal CA per app+accessory and stores the CA key
-//     and cert in the app's age secret store (like the seal key), then issues a
-//     server cert per node whose SANs are the node's container name/alias,
-//     "localhost" and 127.0.0.1, and uploads cert+key+CA next to config.hcl.
-//   - NEW deployments render the listener with tls_cert_file/tls_key_file,
-//     https api_addr/cluster_addr, and Raft retry_join with leader_ca_cert_file;
-//     every client (bao CLI via BAO_ADDR=https + BAO_CACERT, the agent sidecar's
-//     ca_cert, injected VAULT_ADDR/VAULT_CACERT) trusts that CA.
-//   - EXISTING deployments are detected by `tls_disable = true` in their
-//     uploaded config.hcl and keep plain HTTP on the private teploy network;
-//     Setup prints a migration hint instead of switching them.
-//   - The Raft cluster port (8201) is already mutually authenticated TLS with
-//     OpenBao's own request-forwarding certs; the gap is the API port (8200)
-//     and retry_join, which this CA closes.
+// Setup uses one age-stored internal CA per app and accessory to sign each
+// OpenBao node's API listener certificate. The Raft cluster port (8201) uses
+// OpenBao's own mutually authenticated TLS. The internal CA secures the API
+// port (8200), including Raft retry_join requests. Existing deployments with
+// tls_disable = true keep their HTTP listener until re-provisioned.
 
 import (
 	"crypto/ecdsa"
@@ -32,8 +19,7 @@ import (
 	"time"
 )
 
-// TLSMigrationHint is what Setup will print for a deployment still on the
-// plain-HTTP listener once TLS is the default for new deployments.
+// TLSMigrationHint explains how to move an existing HTTP deployment to TLS.
 const TLSMigrationHint = "OpenBao listener runs without TLS (an existing deployment, kept as is). New deployments use TLS from an internal CA; re-provision this accessory to move it to TLS."
 
 // CA is a PEM-encoded internal certificate authority.
@@ -76,7 +62,7 @@ func GenerateCA(commonName string) (CA, error) {
 	return CA{CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), KeyPEM: keyPEM}, nil
 }
 
-// IssueServerCert signs a two-year server+client cert (Raft peers authenticate
+// IssueServerCert signs a one-year server+client cert (Raft peers authenticate
 // as both) for the given DNS names and IPs.
 func (ca CA) IssueServerCert(dnsNames []string, ips []net.IP) (certPEM, keyPEM []byte, err error) {
 	caCert, caKey, err := ca.parse()
@@ -105,7 +91,7 @@ func (ca CA) IssueServerCert(dnsNames []string, ips []net.IP) (certPEM, keyPEM [
 		DNSNames:     dnsNames,
 		IPAddresses:  ips,
 		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.AddDate(2, 0, 0),
+		NotAfter:     now.AddDate(1, 0, 0),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
@@ -121,14 +107,13 @@ func (ca CA) IssueServerCert(dnsNames []string, ips []net.IP) (certPEM, keyPEM [
 }
 
 func (ca CA) parse() (*x509.Certificate, *ecdsa.PrivateKey, error) {
-	cb, _ := pem.Decode(ca.CertPEM)
-	kb, _ := pem.Decode(ca.KeyPEM)
-	if cb == nil || kb == nil {
-		return nil, nil, fmt.Errorf("CA certificate or key is not PEM")
-	}
-	cert, err := x509.ParseCertificate(cb.Bytes)
+	cert, err := parseCertPEM(ca.CertPEM)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parsing CA certificate: %w", err)
+	}
+	kb, _ := pem.Decode(ca.KeyPEM)
+	if kb == nil || kb.Type != "EC PRIVATE KEY" {
+		return nil, nil, fmt.Errorf("CA key is not an EC private key PEM")
 	}
 	key, err := x509.ParseECPrivateKey(kb.Bytes)
 	if err != nil {
@@ -137,7 +122,18 @@ func (ca CA) parse() (*x509.Certificate, *ecdsa.PrivateKey, error) {
 	if !cert.IsCA {
 		return nil, nil, fmt.Errorf("certificate is not a CA")
 	}
+	if !key.PublicKey.Equal(cert.PublicKey) {
+		return nil, nil, fmt.Errorf("CA key does not match its certificate")
+	}
 	return cert, key, nil
+}
+
+func parseCertPEM(data []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("expected certificate PEM")
+	}
+	return x509.ParseCertificate(block.Bytes)
 }
 
 func ecKeyPEM(k *ecdsa.PrivateKey) ([]byte, error) {

@@ -1,6 +1,12 @@
 package openbao
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/useteploy/teploy/internal/ssh"
+)
 
 func TestParseRef(t *testing.T) {
 	cases := []struct {
@@ -43,5 +49,37 @@ func TestCollectRefs(t *testing.T) {
 	}
 	if _, ok := refs["PLAIN"]; ok {
 		t.Error("PLAIN should not be a ref")
+	}
+}
+
+func TestInjectTLS(t *testing.T) {
+	const app = "myapp"
+	dir := accessoryDir(app, defaultAccessory)
+	ca, err := GenerateCA("app test CA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	mock := ssh.NewMockExecutor("h")
+	client := NewClient(mock, &strings.Builder{})
+	mock.Files[dir+"/config.hcl"] = []byte("listener \"tcp\" {\n  tls_disable = true\n}\n")
+	env, volumes, err := client.InjectTLS(ctx, app, "", nil)
+	if err != nil || len(env) != 0 || len(volumes) != 0 {
+		t.Fatal("legacy HTTP deployment should preserve the workload environment and mounts")
+	}
+	mock.Files[dir+"/config.hcl"] = []byte("listener \"tcp\" {\n  tls_cert_file = \"/openbao/tls/current/server.crt\"\n}\n")
+	if _, _, err := client.InjectTLS(ctx, app, "", nil); err == nil {
+		t.Fatal("expected an error when a TLS deployment's CA is unavailable")
+	}
+	mock.Files[dir+"/"+caFileName] = ca.CertPEM
+	env, volumes, err = client.InjectTLS(ctx, app, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["VAULT_ADDR"] != "https://myapp-openbao:8200" || env["VAULT_CACERT"] != "/vault/openbao-ca.pem" {
+		t.Fatalf("incorrect injected OpenBao environment: %v", env)
+	}
+	if got := volumes[dir+"/"+caFileName]; got != "/vault/openbao-ca.pem:ro" {
+		t.Errorf("CA bind mount = %q", got)
 	}
 }

@@ -248,8 +248,7 @@ func (c *Client) DBCreds(ctx context.Context, app, accessory string) (map[string
 // root token directly in the docker exec argv (C08), and the base64 dance
 // existed only to survive argv quoting, which the pipe no longer needs.
 func (c *Client) writeAppPolicy(ctx context.Context, container, root, app string, withDB bool) error {
-	inner := `IFS= read -r teploy_tok; export BAO_ADDR=` + containerAPIAddr + ` BAO_TOKEN="$teploy_tok"; exec bao policy write ` + app + `-read -`
-	if _, err := c.docker.ExecInput(ctx, container, inner, strings.NewReader(root+"\n"+AppReadPolicy(app, withDB))); err != nil {
+	if _, err := c.baoInput(ctx, container, root, "policy write "+app+"-read -", AppReadPolicy(app, withDB)); err != nil {
 		return fmt.Errorf("writing policy: %w", err)
 	}
 	return nil
