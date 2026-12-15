@@ -4,6 +4,8 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.1.62] - 2026-12-14
+
 ### Security
 
 - `teploy update` now requires a dual-signed release (Ed25519 + ML-DSA-65).
@@ -29,6 +31,8 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 - The staging release rehearsal skips its Homebrew tap / Scoop bucket update
   with a notice when `CLI_STAGING_DISTRIBUTION_TOKEN` is not set, instead of
   failing after the release was published and verified.
+
+## [0.1.61] - 2026-12-06
 
 ### Fixed
 
