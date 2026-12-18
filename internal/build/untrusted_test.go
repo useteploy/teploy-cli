@@ -100,6 +100,7 @@ func TestUntrustedScript(t *testing.T) {
 		"--local context='/src/web' --local dockerfile='/src/web/docker' --opt filename='Prod'",
 		"--opt platform='linux/amd64'",
 		"--network teploy-preview-build ", "--restart no ", "src='/b dir',dst=/src,readonly", "@sha256:",
+		"--filter 'name=^/teploy-preview-builder-' --filter label=teploy.role=preview-builder",
 		"builder='teploy-preview-builder-a'", "cache='teploy-preview-cache-a'",
 	} {
 		if !strings.Contains(s, want) {

@@ -4,6 +4,8 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.1.63] - 2026-12-18
+
 ### Security
 
 - Previews are confined. `teploy preview deploy` starts the container on a

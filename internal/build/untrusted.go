@@ -47,8 +47,11 @@ const (
 	untrustedCacheLimits = "0,12000,10000"
 	// A cache unused for this many days is removed by the next build.
 	untrustedCacheDays = "7"
-	// How long a build waits for its turn, and may run, in seconds.
-	untrustedWait, untrustedLimit = "900", "1800"
+	// How long a build waits for its turn, and may run, in seconds. A client
+	// that goes away does not stop its build, so the limit is below the 15
+	// minutes teploy-ship gives one: an abandoned build cannot hold the lock
+	// for longer than a watched one.
+	untrustedWait, untrustedLimit = "900", "840"
 )
 
 // CheckUntrustedSource refuses a checkout whose build inputs are reached
@@ -143,8 +146,10 @@ flock -w ` + untrustedWait + ` 9 || { echo "another untrusted build is still run
 stop() { docker stop -t 10 "$builder" >/dev/null 2>&1 || true; docker rm -f "$builder" >/dev/null 2>&1 || true; }
 trap stop EXIT
 trap 'exit 1' HUP INT TERM PIPE
-# Left by a build that was killed: the lock says none is running.
-for c in $(docker ps -aq --filter label=teploy.role=preview-builder); do docker rm -f "$c" >/dev/null; done
+# Left by a build that was killed: the lock says none is running. The name
+# decides, not the label alone: a container inherits its image's labels, and
+# a branch writes those.
+for c in $(docker ps -aq --filter 'name=^/` + untrustedBuilderPrefix + `' --filter label=teploy.role=preview-builder); do docker rm -f "$c" >/dev/null; done
 mkdir -p "${used%/*}"; touch "$used"
 for v in $(docker volume ls -q --filter label=teploy.role=preview-build-cache); do
   mark="/deployments/${v#` + untrustedCachePrefix + `}/.preview-build"

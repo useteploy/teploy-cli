@@ -279,14 +279,17 @@ iptables -C FORWARD -o tailscale0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1
 
 	// A killed build's builder, a pruned network and a stale cache volume do
 	// not stop the next build, and are gone after it.
-	sh(`docker run -d --name teploy-preview-builder-dead --label teploy.role=preview-builder fixture:1
+	// A production container whose image claims the builder's label stays.
+	sh(`printf 'FROM fixture:1\nLABEL teploy.role=preview-builder\n' | docker build -q -t posing:1 -
+docker run -d --name posing-web-v1 posing:1
+docker run -d --name teploy-preview-builder-dead --label teploy.role=preview-builder fixture:1
 docker volume create --label teploy.role=preview-build-cache teploy-preview-cache-gone
 touch -d '2020-01-01 00:00' /deployments/victim/.preview-build /deployments/walls/.preview-build
 docker rm -f teploy-preview-builder 2>/dev/null; docker network rm teploy-preview-build`)
 	if log, err := buildApp(e, "planter", "FROM alpine:3.24\nRUN true\n"); err != nil {
 		t.Errorf("build after a crash and a network prune: %v\n%s", err, log)
 	}
-	if left := sh(`docker ps -aq --filter label=teploy.role=preview-builder; docker volume ls -q --filter label=teploy.role=preview-build-cache`); left != "teploy-preview-cache-planter" {
+	if left := sh(`docker ps -a --format '{{.Names}}' --filter label=teploy.role=preview-builder; docker volume ls -q --filter label=teploy.role=preview-build-cache`); left != "posing-web-v1\nteploy-preview-cache-planter" {
 		t.Errorf("leftovers after the next build: %q", left)
 	}
 

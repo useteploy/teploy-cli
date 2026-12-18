@@ -52,9 +52,13 @@ Still open:
 - Branches of one app share that app's build cache (`--mount=type=cache` and
   layers), so one branch can poison what another branch of the same app builds
   from. Other apps, and ordinary builds, do not use it.
-- Untrusted builds run one at a time per server. One may take 30 minutes; a
-  build that has waited 15 gives up with the reason, so a slow branch can
-  delay other apps' previews.
+- Untrusted builds run one at a time per server. One may take 14 minutes, and
+  keeps running to that limit if its client goes away; a build that has waited
+  15 gives up with the reason. So a slow branch can delay other apps' previews.
+- A build step can fill the server's disk: the cache cap only guides cleanup,
+  and nothing checks for free space first. Needs a quota.
+- Removing an app leaves its build cache volume until an untrusted build runs
+  on that server a week or more later.
 - The server's public address is refused when it is on an interface (INPUT)
   or is the literal address teploy connects to. Behind NAT and reached by
   name, it is not known without asking a third party: a router that hairpins
