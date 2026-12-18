@@ -100,6 +100,12 @@ const (
 	// updates); `preview list --json` rows carry url with the served
 	// scheme (DELEGATED_DECISIONS §10).
 	CapPreviewExposure = "preview-exposure"
+	// `build --untrusted`: build steps in an isolated, egress-confined
+	// builder on the server; build types it cannot isolate are refused.
+	CapBuildUntrusted = "build-untrusted-v1"
+	// `preview deploy --egress public|none|open`: previews run on a confined
+	// network, public internet only unless the flag says otherwise.
+	CapPreviewEgress = "preview-egress-v1"
 	// `deploy|preview deploy|preview destroy --trigger-stdin --json`:
 	// bounded immutable trigger admission converges on the TARGET's
 	// resident state — durable per-operation receipts under the app
@@ -278,6 +284,8 @@ func MachineCapabilities() []string {
 		CapDoctorDiagnostics,
 		CapPlanApply,
 		CapPreviewExposure,
+		CapBuildUntrusted,
+		CapPreviewEgress,
 		CapTriggerConvergence,
 		CapPreviewCompareDestroy,
 		CapEventsV1,

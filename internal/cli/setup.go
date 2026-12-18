@@ -17,6 +17,7 @@ import (
 	"github.com/useteploy/teploy/internal/config"
 	"github.com/useteploy/teploy/internal/harden"
 	"github.com/useteploy/teploy/internal/network"
+	"github.com/useteploy/teploy/internal/previewnet"
 	"github.com/useteploy/teploy/internal/secret"
 	"github.com/useteploy/teploy/internal/ssh"
 	"golang.org/x/term"
@@ -1056,7 +1057,14 @@ func setupStages() []setupStage {
 						return fmt.Errorf("starting caddy: %w", err)
 					}
 					for _, n := range extraNetworks {
-						if _, err := exec.Run(ctx, fmt.Sprintf("%s network connect %s caddy", env.dockerCmd, n)); err != nil {
+						var err error
+						if _, preview := previewnet.ByName(n); preview {
+							// At its fixed address, or the preview rules drop it.
+							err = previewnet.New(exec, env.dockerCmd).AttachCaddy(ctx, n)
+						} else {
+							_, err = exec.Run(ctx, fmt.Sprintf("%s network connect %s caddy", env.dockerCmd, n))
+						}
+						if err != nil {
 							fmt.Fprintf(w, "  Warning: failed to reattach %s: %v\n", n, err)
 						} else {
 							fmt.Fprintf(w, "  Reattached network %s\n", n)

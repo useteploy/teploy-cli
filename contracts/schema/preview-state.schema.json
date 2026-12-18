@@ -10,7 +10,8 @@
         "url": {"type": "string", "pattern": "^https?://[^/]+$"},
         "base_domain": {"type": "string", "minLength": 1},
         "http_only": {"type": "boolean"},
-        "allow_ips": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        "allow_ips": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "egress": {"enum": ["public", "none", "open"], "$comment": "rev 24, additive: what the container may reach. Absent on records written before previews were confined (those run on the shared network)."}
       },
       "if": {"required": ["http_only"], "properties": {"http_only": {"const": true}}},
       "then": {"properties": {"url": {"pattern": "^http://"}}},

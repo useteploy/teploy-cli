@@ -225,6 +225,20 @@ func TestPreviewDomain(t *testing.T) {
 	}
 }
 
+// previewNetworkJSON is an existing confined network, as docker reports it.
+const previewNetworkJSON = `{"Name":"teploy-preview","Driver":"bridge","EnableIPv6":false,"IPAM":{"Config":[{"Subnet":"172.20.0.0/16","IPRange":"172.20.0.0/17","Gateway":"172.20.0.1"}]},"Options":{"com.docker.network.bridge.name":"teploy-pv0"}}`
+
+// previewNetworkMocks answer for a server whose confined preview network is
+// already in place and whose rules install cleanly.
+func previewNetworkMocks() []ssh.MockCommand {
+	return []ssh.MockCommand{
+		{Match: "docker network ls", Output: "bridge\nteploy\nteploy-preview\n"},
+		{Match: "docker network inspect --format '{{json .}}' 'teploy-preview'", Output: previewNetworkJSON},
+		{Match: "if [ \"$(id -u)\" = 0 ]; then sh -c ", Output: ""},
+		{Match: "docker inspect -f '{{with index .NetworkSettings.Networks", Output: "attached 172.20.255.254"},
+	}
+}
+
 // previewDeployMocks is the mock bundle for a full Deploy against a bare
 // server: port allocation, container start, the candidate health probe
 // (blue/green readiness gate), and the Caddyfile edit/reload/verify

@@ -35,6 +35,7 @@ import (
 // last line exists on the server".
 func newBuildCmd(flags *Flags) *cobra.Command {
 	var version, destination string
+	var untrusted bool
 
 	cmd := &cobra.Command{
 		Use:   "build",
@@ -52,20 +53,33 @@ postcondition ("that image is on the server") holds either way.
 Example:
   git checkout fix/login-500
   teploy build
-  teploy preview deploy fix/login-500 --ttl 24h`,
+  teploy preview deploy fix/login-500 --ttl 24h
+
+--untrusted is for a branch nobody has reviewed, and for automation that
+builds one. Its build steps run on the server in a builder of their own that
+reaches the public internet only, and nothing of it runs on this machine.
+What cannot be built that way is refused: build_local, and an app without a
+Dockerfile. Keep teploy.yml out of the branch's hands as well (the caller
+decides where it comes from).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runBuild(flags, version, destination)
+			return runBuildWith(flags, version, destination, untrusted)
 		},
 	}
 
 	cmd.Flags().StringVar(&version, "version", "", "version identifier (default: git short hash)")
 	cmd.Flags().StringVarP(&destination, "destination", "d", "", "destination overlay (e.g. staging merges teploy.staging.yml)")
 
+	cmd.Flags().BoolVar(&untrusted, "untrusted", false, "build a branch nobody has reviewed: isolated builder, public internet only, refuse what cannot be isolated")
+
 	return cmd
 }
 
 func runBuild(flags *Flags, version, destination string) error {
+	return runBuildWith(flags, version, destination, false)
+}
+
+func runBuildWith(flags *Flags, version, destination string, untrusted bool) error {
 	if version != "" {
 		if err := validateVersionArg(version); err != nil {
 			return err
@@ -123,6 +137,18 @@ func runBuild(flags *Flags, version, destination string) error {
 		}
 		if !flags.JSON {
 			fmt.Printf("No image specified — detected %s build\n", buildMode)
+		}
+	}
+
+	if untrusted && needsBuild {
+		if appCfg.BuildLocal {
+			return fmt.Errorf("--untrusted refuses build_local: the branch's build steps would run on this machine's docker, next to whatever else it holds. Remove build_local so the server builds it")
+		}
+		if buildMode != build.ModeDockerfile {
+			return fmt.Errorf("--untrusted needs a Dockerfile: a %s build reads the branch in a process on the server itself, outside any container", buildMode)
+		}
+		if err := build.CheckUntrustedSource(".", appCfg.Context, appCfg.Dockerfile); err != nil {
+			return err
 		}
 	}
 
@@ -191,7 +217,12 @@ func runBuild(flags *Flags, version, destination string) error {
 	}
 
 	fmt.Fprintln(out, "Building image on server...")
-	image, err = build.NewBuilder(executor, out).Build(ctx, build.BuildConfig{
+	builder := build.NewBuilder(executor, out)
+	buildImage := builder.Build
+	if untrusted {
+		buildImage = builder.BuildUntrusted
+	}
+	image, err = buildImage(ctx, build.BuildConfig{
 		App:        appCfg.App,
 		Version:    version,
 		Mode:       buildMode,

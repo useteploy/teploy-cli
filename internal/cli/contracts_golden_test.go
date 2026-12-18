@@ -335,6 +335,7 @@ func TestContractsPreviewStateListRowGolden(t *testing.T) {
 		Image:     "myapp-build-abc1234",
 		CreatedAt: created,
 		ExpiresAt: created.Add(72 * time.Hour),
+		Egress:    "public",
 	}
 	def := base
 	def.Domain = "preview-feature-login-08e81639.myapp.com"

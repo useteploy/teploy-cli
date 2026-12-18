@@ -323,10 +323,14 @@ func runTriggerCLI(cmd *cobra.Command, flags *Flags, action, branch, image, vers
 		if err != nil {
 			return err
 		}
+		egress, err := previewEgress(opts, cfg)
+		if err != nil {
+			return err
+		}
 		if err := ensureImage(ctx, docker.NewClient(fenced), image, cmd.ErrOrStderr()); err != nil {
 			return err
 		}
-		return mgr.DeployHeld(ctx, preview.DeployConfig{App: cfg.App, Domain: cfg.Domain, Branch: branch, Image: image, Version: version, TTL: ttl, Repo: r.RepositoryID, OwnershipID: r.PreviewIdentity, ExpectedGeneration: &r.ExpectedGeneration, OperationKey: r.OperationKey, ExecutionBindingDigest: binding, SourceRevision: r.Commit, BaseDomain: opts.baseDomain, HTTPOnly: opts.httpOnly, AllowIPs: opts.allowIPs})
+		return mgr.DeployHeld(ctx, preview.DeployConfig{App: cfg.App, Domain: cfg.Domain, Branch: branch, Image: image, Version: version, TTL: ttl, Repo: r.RepositoryID, OwnershipID: r.PreviewIdentity, ExpectedGeneration: &r.ExpectedGeneration, OperationKey: r.OperationKey, ExecutionBindingDigest: binding, SourceRevision: r.Commit, BaseDomain: opts.baseDomain, HTTPOnly: opts.httpOnly, AllowIPs: opts.allowIPs, Egress: egress})
 	})
 }
 
