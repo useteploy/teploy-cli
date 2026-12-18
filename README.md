@@ -749,12 +749,14 @@ not your LAN, tailnet, cloud metadata, the server or its other containers.
 the server can reach (for a preview that needs an accessory or a private
 service). `preview.egress: none` in teploy.yml sets the default; `open` is
 accepted from the flag only, since the file comes from the branch. The rules
-need iptables and root or passwordless sudo on the server; without them
-nothing is deployed. A preview stays down after a reboot: deploy it again.
+need iptables, iproute2, the br_netfilter kernel module and root or
+passwordless sudo on the server; without them nothing is deployed. A preview stays down after a reboot: deploy it again.
 
 To build a branch nobody has reviewed, use `teploy build --untrusted`: its
 build steps run in an isolated builder on the server, with the same limits.
-It needs a Dockerfile and Docker buildx on the server.
+It needs a Dockerfile whose base images are public: the builder has none of the
+server's registry logins. One such build runs at a time per server. Each app
+has its own build cache, which all branches of that app share.
 
 Tailnet-only previews skip the domain and the certificate: the hostname sits
 under the target's Tailscale IP via sslip.io, Caddy serves it on plain HTTP,

@@ -20,7 +20,9 @@ package previewnet
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -132,8 +134,8 @@ func (m *Manager) Ensure(ctx context.Context, n Network) error {
 		return fmt.Errorf("preview network %s: %w", n.Name, err)
 	}
 	// Rules before Caddy: nothing joins a network that is not yet confined.
-	if _, err := m.exec.Run(ctx, rootShell(rulesScript(n, caddyAddress(subnet)))); err != nil {
-		return fmt.Errorf("installing the egress rules of preview network %s (needs root or passwordless sudo, iptables and br_netfilter on the server): %w", n.Name, err)
+	if _, err := m.exec.Run(ctx, rootShell(rulesScript(n, caddyAddress(subnet), m.exec.Host()))); err != nil {
+		return fmt.Errorf("installing the egress rules of preview network %s (needs root or passwordless sudo, iptables, ip and br_netfilter on the server): %w", n.Name, err)
 	}
 	if n.caddy {
 		return m.AttachCaddy(ctx, n.Name)
@@ -205,9 +207,14 @@ func (m *Manager) ensureNetwork(ctx context.Context, n Network) (*net.IPNet, err
 	// A fixed address (Caddy's) needs an explicit subnet, and docker is the
 	// one that knows which ranges are free here: let it pick one under a
 	// throwaway name, then create the real network with that answer.
-	probe := n.Name + "-probe"
+	// The name is random because two apps' first previews may do this at once.
+	var id [6]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return nil, err
+	}
+	probe := n.Name + "-probe-" + hex.EncodeToString(id[:])
 	out, err := m.exec.Run(ctx, fmt.Sprintf(
-		"%[1]s network rm %[2]s >/dev/null 2>&1; %[1]s network create --driver bridge --ipv6=false %[2]s >/dev/null && %[1]s network inspect --format '{{(index .IPAM.Config 0).Subnet}}' %[2]s && %[1]s network rm %[2]s >/dev/null",
+		"%[1]s network create --driver bridge --ipv6=false %[2]s >/dev/null && %[1]s network inspect --format '{{(index .IPAM.Config 0).Subnet}}' %[2]s && %[1]s network rm %[2]s >/dev/null",
 		m.docker, probe))
 	if err != nil {
 		return nil, fmt.Errorf("finding a free subnet: %w", err)
@@ -309,8 +316,13 @@ func rootShell(script string) string {
 	return "if [ \"$(id -u)\" = 0 ]; then sh -c " + q + "; else sudo -n sh -c " + q + "; fi"
 }
 
-// chainRules is the content of n's chain, in order.
-func chainRules(n Network, caddy string) []string {
+// connectedRules stands in n's chain for one DROP per network the server is
+// directly attached to: a variable rulesScript sets on the server.
+const connectedRules = "$connected"
+
+// chainRules is the content of n's chain, in order. host is how the server
+// was reached.
+func chainRules(n Network, caddy, host string) []string {
 	rules := []string{"-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"}
 	if n.caddy {
 		rules = append(rules, "-s "+caddy+"/32 -o "+n.Bridge+" -j RETURN")
@@ -320,6 +332,16 @@ func chainRules(n Network, caddy string) []string {
 	}
 	for _, cidr := range refused {
 		rules = append(rules, "-d "+cidr+" -j DROP")
+	}
+	// Neighbors and own addresses that are public (a provider's LAN).
+	rules = append(rules, connectedRules)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	// The server's public address when it is behind NAT and was reached by it:
+	// a router that loops such packets back would forward them into the LAN.
+	if ip := net.ParseIP(host).To4(); ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+		rules = append(rules, "-d "+ip.String()+"/32 -j DROP")
 	}
 	// Subnet routes and exit nodes put other addresses behind the tailnet.
 	return append(rules, "-o tailscale+ -j DROP")
@@ -332,10 +354,14 @@ func chainRules(n Network, caddy string) []string {
 // Both chains are replaced atomically (iptables-restore), so re-running it
 // never opens a gap under previews that are already up. The hooks must be
 // ahead of every rule that is not one of ours.
-func rulesScript(n Network, caddy string) string {
+func rulesScript(n Network, caddy, host string) string {
 	var chains strings.Builder
 	chains.WriteString("*mangle\n:" + n.Chain + " - [0:0]\n:" + inputChain + " - [0:0]\n")
-	for _, r := range chainRules(n, caddy) {
+	for _, r := range chainRules(n, caddy, host) {
+		if r == connectedRules {
+			chains.WriteString(r + "\n")
+			continue
+		}
 		chains.WriteString("-A " + n.Chain + " " + r + "\n")
 	}
 	chains.WriteString("-A " + inputChain + " -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN\n")
@@ -344,12 +370,9 @@ func rulesScript(n Network, caddy string) string {
 	return `set -eu
 PATH="$PATH:/usr/sbin:/sbin"
 command -v iptables >/dev/null || { echo "iptables is not installed" >&2; exit 1; }
-# Containers on one bridge talk below IP; without this the kernel never shows
-# that traffic to iptables, and previews could reach each other.
-brnf=/proc/sys/net/bridge/bridge-nf-call-iptables
-[ -e "$brnf" ] || modprobe br_netfilter 2>/dev/null || true
-[ "$(cat "$brnf" 2>/dev/null)" = 1 ] || echo 1 > "$brnf" || true
-[ "$(cat "$brnf" 2>/dev/null)" = 1 ] || { echo "bridge-nf-call-iptables cannot be enabled" >&2; exit 1; }
+command -v ip >/dev/null || { echo "ip (iproute2) is not installed" >&2; exit 1; }
+` + bridgeFilterScript("/proc/sys/net/bridge", "/sys/class/net/"+n.Bridge+"/bridge") + `routes=$(ip -4 route show proto kernel scope link)
+connected=$(printf '%s\n' "$routes" | awk '$1 ~ /^[0-9.]+(\/[0-9]+)?$/ { print "-A ` + n.Chain + ` -d " $1 " -j DROP" }')
 in_force() {
   "$1" -w -t mangle -S "$2" | awk -v want="-A $2 $3" '
     /^-A/ { if ($0 == want) { ok = 1; exit } if ($0 !~ / -i teploy-p/) exit }
@@ -359,7 +382,7 @@ hook() {
   in_force "$1" "$2" "$3" || "$1" -w -t mangle -I "$2" 1 $3
   in_force "$1" "$2" "$3" || { echo "$1 rule not in force in mangle $2: $3" >&2; exit 1; }
 }
-iptables-restore -w --noflush <<'TEPLOY_RULES'
+iptables-restore -w --noflush <<TEPLOY_RULES
 ` + chains.String() + `TEPLOY_RULES
 hook iptables FORWARD "-i ` + n.Bridge + ` -j ` + n.Chain + `"
 hook iptables INPUT "-i ` + n.Bridge + ` -j ` + inputChain + `"
@@ -370,5 +393,25 @@ if [ -e /proc/net/if_inet6 ]; then
   hook ip6tables FORWARD "-i ` + n.Bridge + ` -j DROP"
   hook ip6tables INPUT "-i ` + n.Bridge + ` -j DROP"
 fi
+`
+}
+
+// bridgeFilterScript makes the kernel show iptables the traffic between two
+// containers on this one bridge, which it handles below IP: without it
+// previews could reach each other. The setting is the bridge's own. The
+// global ones apply to every bridge on the server (virtual machines, other
+// networks) and are not ours to change; but they come up as 1 when the
+// module loads, so when this is what loads it they go back to 0.
+func bridgeFilterScript(global, bridge string) string {
+	return `if [ ! -e ` + global + `/bridge-nf-call-iptables ]; then
+  modprobe br_netfilter || { echo "the br_netfilter kernel module is not available" >&2; exit 1; }
+  for f in iptables ip6tables arptables; do
+    [ ! -e ` + global + `/bridge-nf-call-$f ] || echo 0 > ` + global + `/bridge-nf-call-$f
+  done
+fi
+for f in iptables ip6tables; do
+  echo 1 > ` + bridge + `/nf_call_$f || true
+  [ "$(cat ` + bridge + `/nf_call_$f 2>/dev/null)" = 1 ] || { echo "nf_call_$f cannot be enabled on the preview bridge" >&2; exit 1; }
+done
 `
 }

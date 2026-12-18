@@ -3,7 +3,9 @@ package previewnet
 import (
 	"context"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,7 +13,7 @@ import (
 )
 
 func TestChainRules(t *testing.T) {
-	public := strings.Join(chainRules(Public, "172.20.255.254"), "\n")
+	public := strings.Join(chainRules(Public, "172.20.255.254", "10.0.0.5:22"), "\n")
 	want := `-m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -s 172.20.255.254/32 -o teploy-pv0 -j RETURN
 -d 0.0.0.0/8 -j DROP
@@ -26,15 +28,21 @@ func TestChainRules(t *testing.T) {
 -d 198.18.0.0/15 -j DROP
 -d 224.0.0.0/4 -j DROP
 -d 240.0.0.0/4 -j DROP
+$connected
 -o tailscale+ -j DROP`
 	if public != want {
 		t.Errorf("public chain:\n%s\nwant:\n%s", public, want)
 	}
-	none := chainRules(None, "172.21.255.254")
+	for host, want := range map[string]bool{"8.8.4.4": true, "8.8.4.4:2222": true, "web1": false, "192.168.1.5": false, "::1": false} {
+		if got := strings.Contains(strings.Join(chainRules(Public, "172.20.255.254", host), "\n"), "-d "+strings.TrimSuffix(host, ":2222")+"/32 -j DROP"); got != want {
+			t.Errorf("reached as %s: its address refused = %v, want %v", host, got, want)
+		}
+	}
+	none := chainRules(None, "172.21.255.254", "10.0.0.5:22")
 	if len(none) != 3 || none[2] != "-j DROP" {
 		t.Errorf("none must drop everything after replies and Caddy: %v", none)
 	}
-	if strings.Contains(strings.Join(chainRules(Build, "172.22.255.254"), "\n"), "-s ") {
+	if strings.Contains(strings.Join(chainRules(Build, "172.22.255.254", "10.0.0.5:22"), "\n"), "-s ") {
 		t.Error("no address may open connections on the build network")
 	}
 }
@@ -43,7 +51,7 @@ func TestChainRules(t *testing.T) {
 // the top of filter/FORWARD, ahead of DOCKER-USER, so a filter rule would
 // never see tailnet-bound packets.
 func TestRulesScript(t *testing.T) {
-	s := rulesScript(Public, "172.20.255.254")
+	s := rulesScript(Public, "172.20.255.254", "web1")
 	if strings.Contains(s, "DOCKER-USER") || strings.Contains(s, "*filter") || !strings.Contains(s, "*mangle\n") {
 		t.Errorf("rules must live in mangle:\n%s", s)
 	}
@@ -62,6 +70,44 @@ func TestRulesScript(t *testing.T) {
 	}
 	if out, err := exec.Command("sh", "-n", "-c", rootShell(s)).CombinedOutput(); err != nil {
 		t.Errorf("quoted script does not parse: %v %s", err, out)
+	}
+}
+
+// Only our bridge is switched to filtered; the global switch is every other
+// bridge's too. It is put back to 0 exactly when loading the module set it.
+func TestBridgeFilterLeavesOtherBridgesAlone(t *testing.T) {
+	for _, loaded := range []string{"", "0", "1"} { // "" = module not loaded
+		dir := t.TempDir()
+		global, want := []string{"iptables", "ip6tables", "arptables"}, loaded
+		if loaded == "" {
+			want = "0"
+		} else {
+			for _, f := range global {
+				if err := os.WriteFile(filepath.Join(dir, "bridge-nf-call-"+f), []byte(loaded+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		script := "modprobe() { for f in iptables ip6tables arptables; do echo 1 > " + dir + "/bridge-nf-call-$f; done; }\nset -eu\n" + bridgeFilterScript(dir, dir)
+		if out, err := exec.Command("sh", "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("%q: %v %s", loaded, err, out)
+		}
+		read := func(name string) string {
+			b, _ := os.ReadFile(filepath.Join(dir, name))
+			return strings.TrimSpace(string(b))
+		}
+		for _, f := range global {
+			if got := read("bridge-nf-call-" + f); got != want {
+				t.Errorf("global %s went from %q to %q, want %q", f, loaded, got, want)
+			}
+		}
+		if read("nf_call_iptables") != "1" || read("nf_call_ip6tables") != "1" {
+			t.Error("our bridge is not filtered")
+		}
+	}
+	out, err := exec.Command("sh", "-c", "modprobe() { return 1; }\nset -eu\n"+bridgeFilterScript(t.TempDir(), t.TempDir())).CombinedOutput()
+	if err == nil {
+		t.Errorf("no module, and the script went on: %s", out)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -55,25 +56,21 @@ func TestCheckUntrustedSourceRefusesLinks(t *testing.T) {
 	}
 }
 
+const confinedBuildNetwork = `{"Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.20.0.0/16","IPRange":"172.20.0.0/17"}]},"Options":{"com.docker.network.bridge.name":"teploy-pb0"}}`
+
 func TestBuildUntrustedFailsClosed(t *testing.T) {
 	cfg := BuildConfig{App: "a", Version: "v", Mode: ModeDockerfile, BuildDir: "/deployments/a/build"}
 
-	mock := ssh.NewMockExecutor("h", ssh.MockCommand{Match: "docker buildx version", Err: errors.New("unknown command")})
-	if _, err := NewBuilder(mock, &bytes.Buffer{}).BuildUntrusted(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "nothing was built") {
-		t.Errorf("no buildx: got %v", err)
-	}
-
 	// The rules cannot be installed: no builder is started.
-	mock = ssh.NewMockExecutor("h",
-		ssh.MockCommand{Match: "docker buildx version", Output: "v"},
+	mock := ssh.NewMockExecutor("h",
 		ssh.MockCommand{Match: "docker network ls", Output: "teploy-preview-build\n"},
-		ssh.MockCommand{Match: "docker network inspect", Output: `{"Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.20.0.0/16","IPRange":"172.20.0.0/17"}]},"Options":{"com.docker.network.bridge.name":"teploy-pb0"}}`},
+		ssh.MockCommand{Match: "docker network inspect", Output: confinedBuildNetwork},
 		ssh.MockCommand{Match: "if [ \"$(id -u)\" = 0 ]", Err: errors.New("sudo: a password is required")})
 	if _, err := NewBuilder(mock, &bytes.Buffer{}).BuildUntrusted(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "nothing was built") {
 		t.Errorf("no rules: got %v", err)
 	}
 	for _, c := range mock.Calls {
-		if strings.Contains(c, "docker run") || strings.Contains(c, "buildx build") {
+		if strings.Contains(c, "docker run") {
 			t.Errorf("ran %q without rules", c)
 		}
 	}
@@ -85,25 +82,31 @@ func TestBuildUntrustedFailsClosed(t *testing.T) {
 	}
 }
 
-func TestBuildUntrustedUsesTheIsolatedBuilder(t *testing.T) {
-	mock := ssh.NewMockExecutor("h",
-		ssh.MockCommand{Match: "docker buildx", Output: "v"},
-		ssh.MockCommand{Match: "docker network ls", Output: "teploy-preview-build\n"},
-		ssh.MockCommand{Match: "docker network inspect", Output: `{"Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.20.0.0/16","IPRange":"172.20.0.0/17"}]},"Options":{"com.docker.network.bridge.name":"teploy-pb0"}}`},
-		ssh.MockCommand{Match: "if [ \"$(id -u)\" = 0 ]"},
-		ssh.MockCommand{Match: "have=$(docker inspect"})
-	tag, err := NewBuilder(mock, &bytes.Buffer{}).BuildUntrusted(context.Background(),
-		BuildConfig{App: "a", Version: "v", Mode: ModeDockerfile, BuildDir: "/b", Platform: "linux/amd64"})
-	if err != nil || tag != "a-build-v" {
-		t.Fatalf("got %q, %v", tag, err)
+// Everything that acts on the branch's instructions is inside the builder
+// container, the build client included: the server's own docker and buildx
+// would fetch registry tokens from the host's network.
+func TestUntrustedScript(t *testing.T) {
+	s := untrustedScript("a-build-v", BuildConfig{App: "a", Version: "v", BuildDir: "/b dir", Context: "web", Dockerfile: "docker/Prod", Platform: "linux/amd64"})
+	if out, err := exec.Command("sh", "-n", "-c", s).CombinedOutput(); err != nil {
+		t.Fatalf("does not parse: %v %s", err, out)
 	}
-	want := "docker buildx build --builder teploy-preview-builder --load --pull --provenance=false -t 'a-build-v' --platform 'linux/amd64' /b"
-	if last := mock.Calls[len(mock.Calls)-1]; last != want {
-		t.Errorf("ran %q\nwant %q", last, want)
-	}
-	for _, c := range mock.Calls {
-		if strings.Contains(c, "docker run") && (!strings.Contains(c, "--network teploy-preview-build ") || !strings.Contains(c, "--restart no ") || !strings.Contains(c, "@sha256:")) {
-			t.Errorf("builder started wrongly: %s", c)
+	for _, bad := range []string{"buildx", "docker build ", "DOCKER_CONFIG"} {
+		if strings.Contains(s, bad) {
+			t.Errorf("the server itself runs %q", bad)
 		}
+	}
+	for _, want := range []string{
+		`docker exec "$builder" buildctl build `,
+		"--local context='/src/web' --local dockerfile='/src/web/docker' --opt filename='Prod'",
+		"--opt platform='linux/amd64'",
+		"--network teploy-preview-build ", "--restart no ", "src='/b dir',dst=/src,readonly", "@sha256:",
+		"builder='teploy-preview-builder-a'", "cache='teploy-preview-cache-a'",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+	if lock, start := strings.Index(s, "flock -w"), strings.Index(s, "docker run"); lock == -1 || lock > start {
+		t.Error("the builder starts outside the lock")
 	}
 }

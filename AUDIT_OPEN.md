@@ -13,7 +13,12 @@ the same address IS reachable unconfined: a LAN address, a tailnet peer, the
 metadata address, a production container, the host by its LAN, gateway and
 tailnet addresses, Caddy, and another preview are refused; the public internet
 and Caddy-to-preview work; build steps meet the same walls; a flushed firewall
-is repaired by the next deploy; nothing confined restarts by itself. **Not
+is repaired by the next deploy; no preview restarts by itself. Also there:
+a registry that names a private address as its token service gets no request
+made to it (with buildx on the server as the control, which does make it);
+two apps building at once share neither cache mounts nor loopback; a build
+after a killed builder, a pruned network and a stale cache works and cleans
+up; the host-wide bridge filtering setting is left as it was. **Not
 proven on a live server.** Owed: the same probes on a real preview target.
 
 Where this departs from the proposal, and why:
@@ -33,8 +38,28 @@ Where this departs from the proposal, and why:
   there is a default, not a guarantee against the branch: a caller that needs
   it pins the file or passes the flag.
 
+- **No docker or buildx client on the server.** BuildKit has its client fetch
+  registry tokens, from an address the registry names. Run on the server, that
+  client is in the host's network with the SSH user's registry logins. So
+  `buildctl` runs inside the confined builder container, and the server only
+  loads the finished image.
+- **Bridge filtering is switched on for our bridges only.** The host-wide
+  `bridge-nf-call-iptables` applies to every bridge on the server. If loading
+  br_netfilter is what set it, it is put back to 0.
+
 Still open:
 
+- Branches of one app share that app's build cache (`--mount=type=cache` and
+  layers), so one branch can poison what another branch of the same app builds
+  from. Other apps, and ordinary builds, do not use it.
+- Untrusted builds run one at a time per server. One may take 30 minutes; a
+  build that has waited 15 gives up with the reason, so a slow branch can
+  delay other apps' previews.
+- The server's public address is refused when it is on an interface (INPUT)
+  or is the literal address teploy connects to. Behind NAT and reached by
+  name, it is not known without asking a third party: a router that hairpins
+  would let a preview reach the ports forwarded there. Networks the server is
+  directly attached to are refused as of the last deploy, not continuously.
 - A firewall flushed while previews are running (`iptables -F` in mangle, a
   firewalld reload) unconfines them until the next preview deploy. Nothing
   watches for it.
@@ -43,9 +68,9 @@ Still open:
   that are private to the operator (an IP-allowlisted service that trusts the
   server's address) are reachable too. Only tailscale interfaces are refused
   by name; another VPN is covered when its routes are private addresses.
-- An untrusted build authenticates to registries with the SSH user's docker
-  login, so the branch can base its image on any private image that login can
-  pull. Use a login scoped to what previews need.
+- An untrusted build has no registry logins, so it cannot use a private base
+  image. Nor can it use a registry on a private address or an image that only
+  the server's docker has.
 - Isolation is a container's: a kernel escape is out of scope, the builder is
   a privileged container (build steps in it are not), and neither previews nor
   builds have CPU, memory or disk limits beyond the builder's cache cap.

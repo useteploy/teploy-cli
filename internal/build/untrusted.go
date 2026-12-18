@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -22,15 +21,34 @@ import (
 // anything the branch contains. An ordinary server build runs them on the
 // docker daemon's own builder: on the default bridge with the LAN, the
 // tailnet and the metadata address in reach, and sharing its cache mounts
-// with production builds. An untrusted build runs them in a separate
-// BuildKit container on a confined network (internal/previewnet).
+// with production builds. An untrusted build runs them in a BuildKit
+// container on a confined network (internal/previewnet).
+//
+// The build's CLIENT runs in that container too. BuildKit asks its client to
+// do things: above all to fetch registry tokens, from an address the
+// registry names, with the client's own registry logins. `docker buildx` on
+// the server would do that from the host's network as the SSH user, so a
+// branch's `FROM registry.example/x` could have it fetch a private address
+// and hand over the answer. Nothing on the server itself acts for the branch
+// but `docker load` of the finished image.
+//
+// The container lives for one build, and one build runs at a time on a
+// server: build steps of two builds would otherwise meet on the builder's
+// loopback or its bridge. Only the cache outlives it, in a volume per app.
 
 const (
-	untrustedBuilder = "teploy-preview-builder"
+	// untrustedBuilderPrefix + app names the builder container.
+	untrustedBuilderPrefix = "teploy-preview-builder-"
+	// untrustedCachePrefix + app names the app's cache volume.
+	untrustedCachePrefix = "teploy-preview-cache-"
 	// Pinned by digest: this container is privileged on the server.
 	untrustedBuilderImage = "moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
-	// Reserved, minimum free and maximum cache size, in MB.
-	untrustedBuilderCache = "0,12000,10000"
+	// Reserved, minimum free and maximum size of one app's cache, in MB.
+	untrustedCacheLimits = "0,12000,10000"
+	// A cache unused for this many days is removed by the next build.
+	untrustedCacheDays = "7"
+	// How long a build waits for its turn, and may run, in seconds.
+	untrustedWait, untrustedLimit = "900", "1800"
 )
 
 // CheckUntrustedSource refuses a checkout whose build inputs are reached
@@ -80,53 +98,74 @@ func CheckUntrustedSource(dir, contextSub, dockerfile string) error {
 	return nil
 }
 
-// BuildUntrusted builds cfg's Dockerfile on the confined builder and loads
-// the image into the server's docker. Dockerfile builds only: Nixpacks plans
-// the build by reading the source in a process on the server itself.
+// BuildUntrusted builds cfg's Dockerfile in a confined builder and loads the
+// image into the server's docker. Dockerfile builds only: Nixpacks plans the
+// build by reading the source in a process on the server itself.
 func (b *Builder) BuildUntrusted(ctx context.Context, cfg BuildConfig) (string, error) {
 	if cfg.Mode != ModeDockerfile {
 		return "", fmt.Errorf("an untrusted build needs a Dockerfile (got %s)", cfg.Mode)
 	}
-	if err := b.ensureUntrustedBuilder(ctx); err != nil {
+	// Rules first, on every build: a reboot since the last one drops them.
+	if err := previewnet.New(b.exec, "docker").Ensure(ctx, previewnet.Build); err != nil {
 		return "", fmt.Errorf("the isolated builder is not available, so nothing was built: %w", err)
 	}
 	tag := ImageTag(cfg.App, cfg.Version)
-	cmd := "docker buildx build --builder " + untrustedBuilder + " --load --pull --provenance=false -t " + ssh.ShellQuote(tag)
-	if cfg.Platform != "" {
-		cmd += " --platform " + ssh.ShellQuote(cfg.Platform)
-	}
-	cmd += remoteBuildTail(cfg.BuildDir, cfg.Context, cfg.Dockerfile)
-	return tag, b.exec.RunStream(ctx, cmd, b.stdout, b.stdout)
+	return tag, b.exec.RunStream(ctx, "sh -c "+ssh.ShellQuote(untrustedScript(tag, cfg)), b.stdout, b.stdout)
 }
 
-func (b *Builder) ensureUntrustedBuilder(ctx context.Context) error {
-	if _, err := b.exec.Run(ctx, "docker buildx version"); err != nil {
-		return fmt.Errorf("docker buildx is not installed on the server (package docker-buildx-plugin): %w", err)
+// untrustedScript is the whole build as one server-side command, so that the
+// lock and the cleanup cover all of it.
+func untrustedScript(tag string, cfg BuildConfig) string {
+	q := ssh.ShellQuote
+	dockerfile := cfg.Dockerfile
+	if dockerfile == "" {
+		dockerfile = "Dockerfile"
 	}
-	// Rules first, on every build: the builder is started on this network,
-	// and a reboot since the last build has dropped them.
-	if err := previewnet.New(b.exec, "docker").Ensure(ctx, previewnet.Build); err != nil {
-		return err
+	contextDir := path.Join("/src", path.Clean("/"+cfg.Context))
+	dockerfile = path.Join(contextDir, dockerfile)
+	client := "buildctl build --progress plain --frontend dockerfile.v0" +
+		" --local context=" + q(contextDir) + " --local dockerfile=" + q(path.Dir(dockerfile)) +
+		" --opt filename=" + q(path.Base(dockerfile)) + " --opt image-resolve-mode=pull" +
+		" --output type=docker,name=" + q(tag) + ",dest=/image.tar"
+	if cfg.Platform != "" {
+		client += " --opt platform=" + q(cfg.Platform)
 	}
-	// No restart policy, so it never runs before the line above has. A
-	// container of another image (an older teploy's) is replaced.
-	run := "docker run -d --name " + untrustedBuilder + " --privileged --restart no --network " + previewnet.Build.Name
+	dns := ""
 	for _, d := range previewnet.DNS {
-		run += " --dns " + d
+		dns += " --dns " + d
 	}
-	run += " --label teploy.role=preview-builder --log-opt max-size=10m -v " + untrustedBuilder + ":/var/lib/buildkit " +
-		untrustedBuilderImage + " --oci-worker-gc --oci-worker-gc-keepstorage " + untrustedBuilderCache
-	script := `have=$(docker inspect -f '{{.Config.Image}} {{.State.Running}}' ` + untrustedBuilder + ` 2>/dev/null || true); ` +
-		`case "$have" in ` +
-		`"` + untrustedBuilderImage + ` true") ;; ` +
-		`"` + untrustedBuilderImage + ` false") docker start ` + untrustedBuilder + ` >/dev/null ;; ` +
-		`"") ` + run + ` >/dev/null ;; ` +
-		`*) docker rm -f ` + untrustedBuilder + ` >/dev/null && ` + run + ` >/dev/null ;; esac && ` +
-		`{ docker buildx inspect ` + untrustedBuilder + ` >/dev/null 2>&1 || ` +
-		`docker buildx create --name ` + untrustedBuilder + ` --driver remote docker-container://` + untrustedBuilder + ` >/dev/null; } && ` +
-		`docker buildx inspect --bootstrap ` + untrustedBuilder + ` >/dev/null`
-	if err := b.exec.RunStream(ctx, script, io.Discard, b.stdout); err != nil {
-		return fmt.Errorf("starting it: %w", err)
-	}
-	return nil
+	return `set -eu
+builder=` + q(untrustedBuilderPrefix+cfg.App) + `
+cache=` + q(untrustedCachePrefix+cfg.App) + `
+used=` + q("/deployments/"+cfg.App+"/.preview-build") + `
+exec 9</deployments
+flock -w ` + untrustedWait + ` 9 || { echo "another untrusted build is still running on this server" >&2; exit 1; }
+stop() { docker stop -t 10 "$builder" >/dev/null 2>&1 || true; docker rm -f "$builder" >/dev/null 2>&1 || true; }
+trap stop EXIT
+trap 'exit 1' HUP INT TERM PIPE
+# Left by a build that was killed: the lock says none is running.
+for c in $(docker ps -aq --filter label=teploy.role=preview-builder); do docker rm -f "$c" >/dev/null; done
+mkdir -p "${used%/*}"; touch "$used"
+for v in $(docker volume ls -q --filter label=teploy.role=preview-build-cache); do
+  mark="/deployments/${v#` + untrustedCachePrefix + `}/.preview-build"
+  [ -n "$(find "$mark" -mtime -` + untrustedCacheDays + ` 2>/dev/null)" ] || docker volume rm "$v" >/dev/null 2>&1 || true
+done
+start() {
+  docker volume create --label teploy.role=preview-build-cache "$cache" >/dev/null || return 1
+  docker run -d --name "$builder" --privileged --restart no --network ` + previewnet.Build.Name + dns + ` --label teploy.role=preview-builder --log-opt max-size=10m -v "$cache":/var/lib/buildkit --mount type=bind,src=` + q(cfg.BuildDir) + `,dst=/src,readonly ` + untrustedBuilderImage + ` --oci-worker-gc --oci-worker-gc-keepstorage ` + untrustedCacheLimits + ` >/dev/null || return 1
+  for _ in $(seq 30); do
+    docker exec "$builder" buildctl debug workers >/dev/null 2>&1 && return 0
+    [ "$(docker inspect -f '{{.State.Running}}' "$builder")" = true ] || break
+    sleep 1
+  done
+  docker logs --tail 5 "$builder" >&2 || true
+  return 1
+}
+# A second try starts from nothing: a cache cut off mid-write must not keep
+# the builder down for good.
+start || { stop; docker volume rm -f "$cache" >/dev/null 2>&1 || true; start; } || { echo "the isolated builder did not start, so nothing was built" >&2; exit 1; }
+timeout ` + untrustedLimit + ` docker exec "$builder" ` + client + `
+docker exec "$builder" cat /image.tar | docker load >/dev/null
+docker image inspect ` + q(tag) + ` >/dev/null
+`
 }
