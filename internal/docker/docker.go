@@ -76,6 +76,14 @@ type RunConfig struct {
 	// matter when its commands land. Zero means legacy/unlabeled (skipped)
 	// — pre-label containers keep working everywhere.
 	Generation uint64
+	// Network replaces the shared "teploy" network (previews: see
+	// internal/previewnet).
+	Network string
+	// NoRestart drops the restart policy: the container stays down after a
+	// reboot or a docker restart instead of coming back by itself.
+	NoRestart bool
+	DNS       []string // docker run --dns, in order
+	CapDrop   []string // docker run --cap-drop, in order
 }
 
 // publishBinding renders a docker -p binding "[ip:]host:container" with
@@ -177,11 +185,24 @@ func (c *Client) run(ctx context.Context, cfg RunConfig, guardPrefix string) (st
 	// command or injecting. The fixed flags are literals and need no quoting;
 	// the optional Cmd override is left raw on purpose (see below).
 	q := ssh.ShellQuote
+	restart, network := "unless-stopped", "teploy"
+	if cfg.NoRestart {
+		restart = "no"
+	}
+	if cfg.Network != "" {
+		network = q(cfg.Network)
+	}
 	args := []string{
 		"docker", "run", "--detach",
-		"--restart", "unless-stopped",
+		"--restart", restart,
 		"--name", q(name),
-		"--network", "teploy",
+		"--network", network,
+	}
+	for _, d := range cfg.DNS {
+		args = append(args, "--dns", q(d))
+	}
+	for _, c := range cfg.CapDrop {
+		args = append(args, "--cap-drop", q(c))
 	}
 
 	// Runtime override (e.g. gVisor's runsc) for containers that need a

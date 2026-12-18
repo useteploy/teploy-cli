@@ -743,6 +743,21 @@ teploy preview deploy fix/login-500 --image app-build-abc1234 --ttl 24h
 Requires Teploy-managed Caddy: previews provision a `preview-<branch>.<domain>`
 route on demand, which an external ingress cannot do.
 
+A preview runs on a network of its own and reaches the public internet only:
+not your LAN, tailnet, cloud metadata, the server or its other containers.
+`--egress none` removes the internet too; `--egress open` gives it everything
+the server can reach (for a preview that needs an accessory or a private
+service). `preview.egress: none` in teploy.yml sets the default; `open` is
+accepted from the flag only, since the file comes from the branch. The rules
+need iptables, iproute2, the br_netfilter kernel module and root or
+passwordless sudo on the server; without them nothing is deployed. A preview stays down after a reboot: deploy it again.
+
+To build a branch nobody has reviewed, use `teploy build --untrusted`: its
+build steps run in an isolated builder on the server, with the same limits.
+It needs a Dockerfile whose base images are public: the builder has none of the
+server's registry logins. One such build runs at a time per server. Each app
+has its own build cache, which all branches of that app share.
+
 Tailnet-only previews skip the domain and the certificate: the hostname sits
 under the target's Tailscale IP via sslip.io, Caddy serves it on plain HTTP,
 and only tailnet addresses get through.

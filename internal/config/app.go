@@ -579,6 +579,28 @@ const (
 	IngressHost     = "host"
 )
 
+// PreviewConfig is the `preview:` block.
+type PreviewConfig struct {
+	// Egress is what a preview container may reach: "public" (default, the
+	// public internet only) or "none". "open" is refused here: this file
+	// comes from the branch being previewed, and a branch does not get to
+	// widen its own reach. `preview deploy --egress open` grants it.
+	Egress string `yaml:"egress,omitempty" toml:"egress"`
+}
+
+func (p *PreviewConfig) validate() error {
+	if p == nil {
+		return nil
+	}
+	switch p.Egress {
+	case "", "public", "none":
+		return nil
+	case "open":
+		return fmt.Errorf("'preview.egress: open' is not accepted from a config file (it comes from the branch being previewed); pass --egress open to `teploy preview deploy`")
+	}
+	return fmt.Errorf("'preview.egress' must be public or none, got %q", p.Egress)
+}
+
 // AppConfig represents the teploy configuration (yml, yaml, or toml).
 type AppConfig struct {
 	// composeImport marks a config read from a Compose file, which has no domain.
@@ -670,6 +692,8 @@ type AppConfig struct {
 	// (monorepo change filtering); absent (nil) = every push on the watched
 	// branch deploys, the historical behavior.
 	Autodeploy *AutodeployConfig `yaml:"autodeploy,omitempty" toml:"autodeploy"`
+	// Preview configures `teploy preview deploy`.
+	Preview *PreviewConfig `yaml:"preview,omitempty" toml:"preview"`
 	// Git is the `git:` block: the repository this app builds from
 	// (Teploy home only). With it set, `image:` must be empty — the
 	// app builds from source.
@@ -1246,6 +1270,9 @@ func ReservedDomainLabelWarnings(domain, ingress string) []string {
 
 func (c *AppConfig) validate() error {
 	if err := ValidateName(c.App); err != nil {
+		return err
+	}
+	if err := c.Preview.validate(); err != nil {
 		return err
 	}
 	// Host ingress publishes a raw port and needs no domain; every other mode
@@ -1869,6 +1896,9 @@ func mergeConfigs(base, overlay *AppConfig) {
 	}
 	if overlay.Parallel != 0 {
 		base.Parallel = overlay.Parallel
+	}
+	if overlay.Preview != nil {
+		base.Preview = overlay.Preview
 	}
 	if overlay.Autodeploy != nil {
 		base.Autodeploy = overlay.Autodeploy

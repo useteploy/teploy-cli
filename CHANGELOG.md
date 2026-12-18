@@ -4,6 +4,41 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.1.63] - 2026-12-18
+
+### Security
+
+- Previews are confined. `teploy preview deploy` starts the container on a
+  network of its own that reaches the public internet only: not the LAN, the
+  tailnet, cloud metadata, the server itself, other containers or other
+  previews. `--egress none` removes the internet as well; `--egress open` is
+  the old behavior. `preview.egress` in teploy.yml accepts `public` and
+  `none`; `open` is accepted from the flag only, because the file comes from
+  the branch being previewed. The rules are installed and checked before every
+  preview starts, and a server where they cannot be installed deploys nothing.
+- `teploy build --untrusted` builds a branch nobody has reviewed: its build
+  steps run on the server in a BuildKit container of their own with the same
+  limits, not on the docker daemon's builder. The build client runs in there
+  too, without the server's registry logins. The cache is per app. `build_local`, apps without a
+  Dockerfile, and a context, Dockerfile or ignore file that is a symlink are
+  refused.
+
+### Changed
+
+- Because of the above, a preview now needs iptables, iproute2, br_netfilter
+  and root or passwordless sudo on the server; cannot reach accessories or private services (a tailnet
+  database, an internal API) unless deployed with `--egress open`; resolves
+  names through public DNS; and does not come back by itself after a reboot or
+  a docker restart (deploy it again). Previews already running keep their old
+  network until they are redeployed or expire.
+- Upgrade every teploy client that uses a server together. An older
+  `teploy preview deploy` still starts an unconfined preview. An older
+  `teploy setup` that recreates Caddy leaves existing previews unreachable
+  until the next preview deploy with this version. An older client refuses a
+  teploy.yml that has the new `preview:` key, so add the key last.
+- The machine interface advertises `preview-egress-v1` and
+  `build-untrusted-v1`; `preview list --json` rows carry `egress`.
+
 ## [0.1.62] - 2026-12-14
 
 ### Security

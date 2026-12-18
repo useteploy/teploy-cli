@@ -15,6 +15,7 @@ import (
 	"github.com/useteploy/teploy/internal/config"
 	"github.com/useteploy/teploy/internal/notify"
 	"github.com/useteploy/teploy/internal/preview"
+	"github.com/useteploy/teploy/internal/previewnet"
 	"github.com/useteploy/teploy/internal/trigger"
 )
 
@@ -41,6 +42,17 @@ type previewDeployOpts struct {
 	baseDomain string
 	httpOnly   *bool
 	allowIPs   []string
+	egress     string // "" = teploy.yml's preview.egress, else public
+}
+
+// previewEgress resolves what a preview may reach: the flag, else the
+// config, else public. Only the flag can say open (PreviewConfig refuses it).
+func previewEgress(opts previewDeployOpts, appCfg *config.AppConfig) (previewnet.Egress, error) {
+	value := opts.egress
+	if value == "" && appCfg.Preview != nil {
+		value = appCfg.Preview.Egress
+	}
+	return previewnet.ParseEgress(value)
 }
 
 func newPreviewDeployCmd(flags *Flags) *cobra.Command {
@@ -67,6 +79,7 @@ func newPreviewDeployCmd(flags *Flags) *cobra.Command {
 			opts.ttl, _ = cmd.Flags().GetString("ttl")
 			opts.image, _ = cmd.Flags().GetString("image")
 			opts.baseDomain, _ = cmd.Flags().GetString("base-domain")
+			opts.egress, _ = cmd.Flags().GetString("egress")
 			httpOnly, _ := cmd.Flags().GetBool("http-only")
 			allowIPs, _ := cmd.Flags().GetStringSlice("allow-ip")
 			if err := finishPreviewDeployOpts(cmd, &opts, httpOnly, allowIPs); err != nil {
@@ -105,7 +118,17 @@ Tailnet-only preview (plain HTTP, reachable only from Tailscale addresses):
 
 --base-domain, --http-only and --allow-ip are recorded with the preview;
 a later deploy of the same branch keeps them unless it passes them again
-(--http-only=false turns HTTP-only off, --allow-ip "" clears the list).`,
+(--http-only=false turns HTTP-only off, --allow-ip "" clears the list).
+
+A preview runs code that may not have been reviewed, so it runs on a network
+of its own and reaches the public internet only: not the LAN, the tailnet,
+cloud metadata, this server, or other containers. --egress none removes the
+internet too; --egress open gives it everything the server can reach. The
+default can be set with preview.egress in teploy.yml (public or none; open is
+accepted from the flag only, because the file comes from the branch). The
+rules need root or passwordless sudo on the server; if they cannot be
+installed, nothing is deployed. A preview does not restart by itself after a
+reboot or a docker restart: deploy it again.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := finishPreviewDeployOpts(cmd, &opts, httpOnly, allowIPs); err != nil {
@@ -119,6 +142,7 @@ a later deploy of the same branch keeps them unless it passes them again
 	cmd.Flags().StringVar(&opts.image, "image", "", "image to run (default: teploy.yml's image, else <app>-build-<git hash>)")
 	cmd.Flags().StringVar(&opts.baseDomain, "base-domain", "", "hostname base instead of the app domain (e.g. 100-64-1-2.sslip.io)")
 	cmd.Flags().BoolVar(&httpOnly, "http-only", false, "serve the preview over plain HTTP (no certificate)")
+	cmd.Flags().StringVar(&opts.egress, "egress", "", "what the preview may reach: public, none or open (default: teploy.yml's preview.egress, else public)")
 	cmd.Flags().StringSliceVar(&allowIPs, "allow-ip", nil, "only this IP/CIDR may reach the preview (repeatable)")
 
 	return cmd
@@ -133,6 +157,9 @@ func finishPreviewDeployOpts(cmd *cobra.Command, opts *previewDeployOpts, httpOn
 		if err := preview.ValidateBaseDomain(opts.baseDomain); err != nil {
 			return err
 		}
+	}
+	if _, err := previewnet.ParseEgress(opts.egress); err != nil {
+		return err
 	}
 	opts.httpOnly = nil
 	if cmd.Flags().Changed("http-only") {
@@ -168,6 +195,11 @@ func runPreviewDeploy(flags *Flags, branch string, opts previewDeployOpts) error
 	// the failure mode is "useful error" not "silently broken preview".
 	if !appCfg.UsesCaddy() {
 		return fmt.Errorf("'teploy preview' requires Teploy-managed Caddy; this app uses ingress: %s — add the preview hostname route at your external ingress and deploy the branch with -d instead", appCfg.Ingress)
+	}
+
+	egress, err := previewEgress(opts, appCfg)
+	if err != nil {
+		return err
 	}
 
 	ttl, err := time.ParseDuration(ttlStr)
@@ -236,6 +268,7 @@ func runPreviewDeploy(flags *Flags, branch string, opts previewDeployOpts) error
 		BaseDomain: opts.baseDomain,
 		HTTPOnly:   opts.httpOnly,
 		AllowIPs:   opts.allowIPs,
+		Egress:     egress,
 	})
 	recordAppEvent(ctx, executor, appCfg.App, events.KindPreviewDeploy, err, map[string]any{"branch": branch})
 

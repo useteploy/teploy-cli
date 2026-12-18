@@ -64,6 +64,7 @@ func previewMockExecutor(host string, commands ...ssh.MockCommand) *ssh.MockExec
 	// the inventory still shows. An empty inventory models a server whose
 	// preview container is already gone.
 	commands = append(commands, ssh.MockCommand{Match: "docker inspect -f '{{.Image}}'", Output: "sha256:" + strings.Repeat("d", 64)}, ssh.MockCommand{Match: "mkdir -p", Output: ""}, ssh.MockCommand{Match: "mkdir /deployments/", Output: ""}, ssh.MockCommand{Match: "mv -f --", Output: ""}, ssh.MockCommand{Match: "rm -rf", Output: ""}, ssh.MockCommand{Match: "docker ps --all --no-trunc --format", Output: ""}, ssh.MockCommand{Match: "docker exec caddy caddy reload", Output: ""}, ssh.MockCommand{Match: "docker stop", Output: ""}, ssh.MockCommand{Match: "docker rm", Output: ""})
+	commands = append(commands, previewNetworkMocks()...)
 	return ssh.NewMockExecutor(host, commands...)
 }
 

@@ -1,5 +1,89 @@
 # Open audit items
 
+## 2026-12-18 — preview isolation: confined egress and untrusted builds (fixed in code, not live-proven)
+
+Answers teploy-ship's "preview containers have unrestricted egress"
+(2026-09-24) and the CLI half of its "preview builds run the agent's branch"
+(SHIP-02 survey). `internal/previewnet`, `internal/build/untrusted.go`,
+capabilities `preview-egress-v1` and `build-untrusted-v1`, contracts rev 24.
+
+Proven on a disposable docker-in-docker host (Docker 29, iptables-nft, arm64)
+by `TestConfinementIntegration`, with every refusal paired with a control that
+the same address IS reachable unconfined: a LAN address, a tailnet peer, the
+metadata address, a production container, the host by its LAN, gateway and
+tailnet addresses, Caddy, and another preview are refused; the public internet
+and Caddy-to-preview work; build steps meet the same walls; a flushed firewall
+is repaired by the next deploy; no preview restarts by itself. Also there:
+a registry that names a private address as its token service gets no request
+made to it (with buildx on the server as the control, which does make it);
+two apps building at once share neither cache mounts nor loopback; a build
+after a killed builder, a pruned network and a stale cache works and cleans
+up; the host-wide bridge filtering setting is left as it was. **Not
+proven on a live server.** Owed: the same probes on a real preview target.
+
+Where this departs from the proposal, and why:
+
+- **Not `DOCKER-USER`.** tailscaled inserts its chain at the top of
+  filter/FORWARD, with `-o tailscale0 -j ACCEPT`. A packet for the tailnet is
+  accepted there and never reaches `DOCKER-USER`, so the proposed rule would
+  have left open exactly the path it was for (reproduced on the fixture). The
+  rules are in the mangle table, which runs before filter and cannot be
+  overruled by it. They also do not depend on dockerd's chains or backend.
+- **INPUT as well as FORWARD.** The host's own addresses are not forwarded
+  traffic. IPv6 is refused whole: the network has none.
+- **No boot-time persistence.** Confined containers have no restart policy, so
+  a reboot or docker restart that loses the rules also leaves what they
+  confine stopped. The cost is that a preview is down until it is redeployed.
+- **`open` only from `--egress`.** teploy.yml is the branch's file. `none`
+  there is a default, not a guarantee against the branch: a caller that needs
+  it pins the file or passes the flag.
+
+- **No docker or buildx client on the server.** BuildKit has its client fetch
+  registry tokens, from an address the registry names. Run on the server, that
+  client is in the host's network with the SSH user's registry logins. So
+  `buildctl` runs inside the confined builder container, and the server only
+  loads the finished image.
+- **Bridge filtering is switched on for our bridges only.** The host-wide
+  `bridge-nf-call-iptables` applies to every bridge on the server. If loading
+  br_netfilter is what set it, it is put back to 0.
+
+Still open:
+
+- Branches of one app share that app's build cache (`--mount=type=cache` and
+  layers), so one branch can poison what another branch of the same app builds
+  from. Other apps, and ordinary builds, do not use it.
+- Untrusted builds run one at a time per server. One may take 14 minutes, and
+  keeps running to that limit if its client goes away; a build that has waited
+  15 gives up with the reason. So a slow branch can delay other apps' previews.
+- A build step can fill the server's disk: the cache cap only guides cleanup,
+  and nothing checks for free space first. Needs a quota.
+- Removing an app leaves its build cache volume until an untrusted build runs
+  on that server a week or more later.
+- The server's public address is refused when it is on an interface (INPUT)
+  or is the literal address teploy connects to. Behind NAT and reached by
+  name, it is not known without asking a third party: a router that hairpins
+  would let a preview reach the ports forwarded there. Networks the server is
+  directly attached to are refused as of the last deploy, not continuously.
+- A firewall flushed while previews are running (`iptables -F` in mangle, a
+  firewalld reload) unconfines them until the next preview deploy. Nothing
+  watches for it.
+- The public internet is open to a `public` preview and to build steps: they
+  can send out whatever the image or the branch contains. Public addresses
+  that are private to the operator (an IP-allowlisted service that trusts the
+  server's address) are reachable too. Only tailscale interfaces are refused
+  by name; another VPN is covered when its routes are private addresses.
+- An untrusted build has no registry logins, so it cannot use a private base
+  image. Nor can it use a registry on a private address or an image that only
+  the server's docker has.
+- Isolation is a container's: a kernel escape is out of scope, the builder is
+  a privileged container (build steps in it are not), and neither previews nor
+  builds have CPU, memory or disk limits beyond the builder's cache cap.
+- `teploy build` without `--untrusted` is unchanged: build steps of an
+  ordinary build run on the docker daemon's default bridge.
+- `teploy preview deploy` has no `-d/--destination` and reads the base
+  teploy.yml only, while `teploy build` has one. Found here, not changed.
+  teploy-ship passes `-d` to both, so `SHIP_PREVIEW_DESTINATION` cannot work.
+
 ## 2026-11-25 — `teploy sandbox` (early access, self-hosted)
 
 Branch `feat/sandbox-command`. `teploy sandbox host|new|ls|exec|cp|stop|resume|fork|rm`,

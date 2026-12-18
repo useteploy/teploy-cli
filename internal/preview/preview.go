@@ -18,6 +18,7 @@ import (
 	"github.com/useteploy/teploy/internal/caddy"
 	"github.com/useteploy/teploy/internal/deploy"
 	"github.com/useteploy/teploy/internal/docker"
+	"github.com/useteploy/teploy/internal/previewnet"
 	"github.com/useteploy/teploy/internal/ssh"
 	"github.com/useteploy/teploy/internal/state"
 )
@@ -79,6 +80,10 @@ type State struct {
 	HTTPOnly bool `json:"http_only,omitempty"`
 	// AllowIPs: when non-empty, only these IPs/CIDRs reach the route.
 	AllowIPs []string `json:"allow_ips,omitempty"`
+	// Egress is what the container was allowed to reach (public, none or
+	// open). Empty on records written before previews were confined: those
+	// run on the shared network. Never inherited by an update.
+	Egress string `json:"egress,omitempty"`
 }
 
 // URL is the preview's address with the scheme its route actually serves:
@@ -126,6 +131,10 @@ type DeployConfig struct {
 	// AllowIPs: nil = inherit; non-nil replaces the allowlist (an empty
 	// non-nil slice clears it). Entries are IPs or CIDRs.
 	AllowIPs []string
+	// Egress is what the preview may reach; "" = public internet only.
+	// Unlike the exposure fields it is NOT inherited from the record: an
+	// `open` granted once must be granted again by whoever deploys next.
+	Egress previewnet.Egress
 }
 
 // exposure is the resolved route mode for one Deploy.
@@ -509,6 +518,18 @@ func (m *Manager) deployLocked(ctx context.Context, cfg DeployConfig) error {
 	if err != nil {
 		return err
 	}
+	// The network the preview runs on, with its egress rules proven in force,
+	// also before anything is mutated: no rules, no preview.
+	egress, err := previewnet.ParseEgress(string(cfg.Egress))
+	if err != nil {
+		return err
+	}
+	network, confined := previewnet.ForEgress(egress)
+	if confined {
+		if err := previewnet.New(m.exec, "docker").Ensure(ctx, network); err != nil {
+			return fmt.Errorf("the preview cannot be confined to %q egress, so nothing was deployed: %w (--egress open deploys it with everything this server can reach)", egress, err)
+		}
+	}
 	if existing != nil && existingPath == legacyPreviewStatePath(cfg.App, cfg.Branch) {
 		adopted := *existing
 		adopted.ID = PreviewID(cfg.App, cfg.Branch)
@@ -539,6 +560,7 @@ func (m *Manager) deployLocked(ctx context.Context, cfg DeployConfig) error {
 	if len(exp.allowIPs) > 0 {
 		fmt.Fprintf(m.out, "  Allow: %s\n", strings.Join(exp.allowIPs, " "))
 	}
+	fmt.Fprintf(m.out, "  Egress: %s\n", egress)
 
 	// Ensure preview directory exists.
 	if _, err := m.exec.Run(ctx, "mkdir -p "+previewDir(cfg.App)); err != nil {
@@ -592,7 +614,7 @@ func (m *Manager) deployLocked(ctx context.Context, cfg DeployConfig) error {
 	if cfg.EnvFile != "" {
 		envFiles = []string{cfg.EnvFile}
 	}
-	_, err = m.docker.Run(ctx, docker.RunConfig{
+	run := docker.RunConfig{
 		App:      cfg.App,
 		Process:  process,
 		Version:  cfg.Version,
@@ -602,7 +624,14 @@ func (m *Manager) deployLocked(ctx context.Context, cfg DeployConfig) error {
 		EnvFiles: envFiles,
 		Env:      cfg.Env,
 		Volumes:  cfg.Volumes,
-	})
+	}
+	if confined {
+		// No restart policy: the rules do not survive a reboot, so neither
+		// may the preview. No NET_RAW: forged packets could pass for Caddy's.
+		run.Network, run.NoRestart = network.Name, true
+		run.DNS, run.CapDrop = previewnet.DNS, []string{"NET_RAW"}
+	}
+	_, err = m.docker.Run(ctx, run)
 	if err != nil {
 		return abortCandidate(err, "starting preview container %s", containerName)
 	}
@@ -653,6 +682,7 @@ func (m *Manager) deployLocked(ctx context.Context, cfg DeployConfig) error {
 		BaseDomain: exp.recorded,
 		HTTPOnly:   exp.httpOnly,
 		AllowIPs:   exp.allowIPs,
+		Egress:     string(egress),
 	}
 	state.ImageDigest, err = m.docker.ContainerImageDigest(ctx, containerName)
 	if err != nil {
