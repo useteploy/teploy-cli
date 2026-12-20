@@ -759,7 +759,7 @@ server's registry logins. One such build runs at a time per server. Each app
 has its own build cache, which all branches of that app share. A build and its
 cache get at most 20 GB of disk, in `/deployments/<app>/.preview-build.img`
 (needs `mkfs.ext4`, loop devices and 13 GB free on the server). The image
-itself can be about a quarter of that.
+itself can be about a sixth of that.
 
 Tailnet-only previews skip the domain and the certificate: the hostname sits
 under the target's Tailscale IP via sslip.io, Caddy serves it on plain HTTP,

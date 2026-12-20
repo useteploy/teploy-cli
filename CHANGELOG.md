@@ -13,7 +13,7 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
   room, so a build that fills its disk fails by itself instead of filling the
   server's. The finished image is loaded only if the server has room for it.
   Such a build now needs `mkfs.ext4` (e2fsprogs), loop devices and 13 GB free
-  on the server. An image can be about a quarter of the limit, because the
+  on the server. An image can be about a sixth of the limit, because the
   build holds it in several forms.
 
 ### Fixed
