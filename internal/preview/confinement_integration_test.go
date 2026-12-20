@@ -298,7 +298,7 @@ docker rm -f teploy-preview-builder 2>/dev/null; docker network rm teploy-previe
 	// made first: the limit is its size, whoever made it.
 	for what, step := range map[string]string{
 		"a build that fills its disk": "dd if=/dev/zero of=/x bs=1M count=6000",
-		"an image with a sparse file": "truncate -s 60G /x",
+		"an image with a sparse file": "truncate -s 10G /x",
 	} {
 		sh(`mkdir -p /deployments/filler; cd /deployments/filler; rm -f .preview-build.img; truncate -s 2000M .preview-build.img; mkfs.ext4 -q -F .preview-build.img`)
 		log, err := buildApp(e, "filler", "FROM alpine:3.24\nRUN "+step+"\n")
