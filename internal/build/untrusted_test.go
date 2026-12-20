@@ -101,7 +101,12 @@ func TestUntrustedScript(t *testing.T) {
 		"--opt platform='linux/amd64'",
 		"--network teploy-preview-build ", "--restart no ", "src='/b dir',dst=/src,readonly", "@sha256:",
 		"--filter 'name=^/teploy-preview-builder-' --filter label=teploy.role=preview-builder",
-		"builder='teploy-preview-builder-a'", "cache='teploy-preview-cache-a'",
+		"builder='teploy-preview-builder-a'", "used='/deployments/a/.preview-build'",
+		// The disk limit: nothing is written outside the app's disk file, and
+		// the image is unpacked there before the server's docker gets it.
+		`src="$disk",dst=/disk.img`, "mount -t ext4 -o loop /disk.img /var/lib/buildkit",
+		"tar=false,dest=/var/lib/buildkit/image ", `--opt "context:image=oci-layout://image@$digest" --opt platform='linux/amd64'`,
+		`docker exec "$builder" cat /var/lib/buildkit/copy/image.tar | docker load`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in:\n%s", want, s)
@@ -109,5 +114,8 @@ func TestUntrustedScript(t *testing.T) {
 	}
 	if lock, start := strings.Index(s, "flock -w"), strings.Index(s, "docker run"); lock == -1 || lock > start {
 		t.Error("the builder starts outside the lock")
+	}
+	if check, load := strings.Index(s, "--oci-layout image="), strings.Index(s, "docker load"); check == -1 || check > load {
+		t.Error("the image is loaded before it was unpacked under the limit")
 	}
 }

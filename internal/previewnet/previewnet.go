@@ -371,6 +371,9 @@ func rulesScript(n Network, caddy, host string) string {
 PATH="$PATH:/usr/sbin:/sbin"
 command -v iptables >/dev/null || { echo "iptables is not installed" >&2; exit 1; }
 command -v ip >/dev/null || { echo "ip (iproute2) is not installed" >&2; exit 1; }
+# One at a time: two first previews would both find a hook missing and add it.
+exec 8>/run/teploy-previewnet.lock
+timeout 120 flock 8 || { echo "another preview's rules are still being installed" >&2; exit 1; }
 ` + bridgeFilterScript("/proc/sys/net/bridge", "/sys/class/net/"+n.Bridge+"/bridge") + `routes=$(ip -4 route show proto kernel scope link)
 connected=$(printf '%s\n' "$routes" | awk '$1 ~ /^[0-9.]+(\/[0-9]+)?$/ { print "-A ` + n.Chain + ` -d " $1 " -j DROP" }')
 in_force() {

@@ -55,9 +55,14 @@ Still open:
 - Untrusted builds run one at a time per server. One may take 14 minutes, and
   keeps running to that limit if its client goes away; a build that has waited
   15 gives up with the reason. So a slow branch can delay other apps' previews.
-- A build step can fill the server's disk: the cache cap only guides cleanup,
-  and nothing checks for free space first. Needs a quota.
-- Removing an app leaves its build cache volume until an untrusted build runs
+- Fixed 2026-12-20: a build step could fill the server's disk. A build and its
+  cache now live in one fixed-size disk file per app (20 GB at most), where
+  a second BuildKit that has never seen any of the image also unpacks it and
+  writes the copy that `docker load` gets: a few KB can otherwise unpack to any size
+  (a sparse base layer, a layer used many times, a layer that claims to be
+  another; all pinned by `TestUntrustedImageBombsIntegration`). What a running preview writes
+  to its own container is still not limited.
+- Removing an app leaves its build disk file until an untrusted build runs
   on that server a week or more later.
 - The server's public address is refused when it is on an interface (INPUT)
   or is the literal address teploy connects to. Behind NAT and reached by
@@ -77,7 +82,7 @@ Still open:
   the server's docker has.
 - Isolation is a container's: a kernel escape is out of scope, the builder is
   a privileged container (build steps in it are not), and neither previews nor
-  builds have CPU, memory or disk limits beyond the builder's cache cap.
+  builds have CPU or memory limits.
 - `teploy build` without `--untrusted` is unchanged: build steps of an
   ordinary build run on the docker daemon's default bridge.
 - `teploy preview deploy` has no `-d/--destination` and reads the base

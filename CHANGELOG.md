@@ -4,7 +4,26 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.1.64] - 2026-12-20
+
+### Security
+
+- `teploy build --untrusted` has a disk limit. Everything a build writes goes
+  into one disk file per app, at most 20 GB and less on a server with little
+  room, so a build that fills its disk fails by itself instead of filling the
+  server's. The finished image is loaded only if the server has room for it.
+  Such a build now needs `mkfs.ext4` (e2fsprogs), loop devices and 13 GB free
+  on the server. An image can be about a sixth of the limit, because the
+  build holds it in several forms.
+
+### Fixed
+
+- Two first previews deployed at the same moment could add the same firewall
+  hook twice. It was harmless, and no longer happens.
+
 ## [0.1.63] - 2026-12-18
+
+Not published on its own: 0.1.64 is the first release with these changes.
 
 ### Security
 

@@ -283,14 +283,42 @@ iptables -C FORWARD -o tailscale0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1
 	sh(`printf 'FROM fixture:1\nLABEL teploy.role=preview-builder\n' | docker build -q -t posing:1 -
 docker run -d --name posing-web-v1 posing:1
 docker run -d --name teploy-preview-builder-dead --label teploy.role=preview-builder fixture:1
-docker volume create --label teploy.role=preview-build-cache teploy-preview-cache-gone
+mkdir -p /deployments/gone; touch /deployments/gone/.preview-build.img
 touch -d '2020-01-01 00:00' /deployments/victim/.preview-build /deployments/walls/.preview-build
 docker rm -f teploy-preview-builder 2>/dev/null; docker network rm teploy-preview-build`)
 	if log, err := buildApp(e, "planter", "FROM alpine:3.24\nRUN true\n"); err != nil {
 		t.Errorf("build after a crash and a network prune: %v\n%s", err, log)
 	}
-	if left := sh(`docker ps -a --format '{{.Names}}' --filter label=teploy.role=preview-builder; docker volume ls -q --filter label=teploy.role=preview-build-cache`); left != "posing-web-v1\nteploy-preview-cache-planter" {
+	if left := sh(`docker ps -a --format '{{.Names}}' --filter label=teploy.role=preview-builder; ls /deployments/*/.preview-build.img`); left != "posing-web-v1\n/deployments/planter/.preview-build.img" {
 		t.Errorf("leftovers after the next build: %q", left)
+	}
+
+	// The disk limit. Real files, and a sparse one that only grows when the
+	// image is written out, both stop at the app's disk file. A small file is
+	// made first: the limit is its size, whoever made it.
+	for what, step := range map[string]string{
+		"a build that fills its disk": "dd if=/dev/zero of=/x bs=1M count=6000",
+		"an image with a sparse file": "truncate -s 10G /x",
+	} {
+		sh(`mkdir -p /deployments/filler; cd /deployments/filler; rm -f .preview-build.img; truncate -s 2000M .preview-build.img; mkfs.ext4 -q -F .preview-build.img`)
+		log, err := buildApp(e, "filler", "FROM alpine:3.24\nRUN "+step+"\n")
+		if err == nil || !strings.Contains(strings.ToLower(log), "no space left") {
+			t.Errorf("%s: got %v, want no space left\n%s", what, err, log)
+		}
+		if size := sh("stat -c %s /deployments/filler/.preview-build.img"); size != "2097152000" {
+			t.Errorf("%s: the disk file was replaced (%s bytes), so it was not the limit\n%s", what, size, log)
+		}
+		if err := func() error { _, err := e.Run(ctx, "docker image inspect filler-build-v"); return err }(); err == nil {
+			t.Errorf("%s: an image was loaded", what)
+		}
+	}
+	if log, err := buildApp(e, "filler", "FROM alpine:3.24\nRUN true\n"); err != nil {
+		t.Errorf("the build after a full disk: %v\n%s", err, log)
+	} else {
+		t.Logf("the build after a full disk:\n%s", log)
+	}
+	if loops := sh("losetup -a | grep -c preview-build || true"); loops != "0" {
+		t.Errorf("%s loop devices left attached", loops)
 	}
 
 	// A hostile registry names a private address as its token service. Nobody
