@@ -11,18 +11,18 @@ import (
 	"time"
 
 	"github.com/useteploy/teploy/internal/build"
+	"github.com/useteploy/teploy/internal/ssh"
 )
 
-// A base image of a few KB whose one file is a 10 GB hole: BuildKit passes
-// such a layer on without unpacking it when no step runs in it, and docker
-// load would write every zero to the server's disk. Same fixture as
-// TestConfinementIntegration.
-func TestUntrustedSparseBaseIntegration(t *testing.T) {
+// Images that are small to build and huge to load. docker load would write
+// each of them out on the server; the build must refuse them at its own disk
+// limit. Same fixture as TestConfinementIntegration.
+func TestUntrustedImageBombsIntegration(t *testing.T) {
 	name := os.Getenv("TEPLOY_PREVIEW_DIND")
 	if name == "" {
 		t.Skip("TEPLOY_PREVIEW_DIND is not set")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	e := dindExecutor{name}
 	sh := func(cmd string) string {
@@ -34,24 +34,51 @@ func TestUntrustedSparseBaseIntegration(t *testing.T) {
 		return strings.TrimSpace(out)
 	}
 	sh(sparseRegistry)
-	defer e.Run(context.Background(), "ip netns pids bomb | xargs -r kill; ip netns del bomb; docker rmi -f bomb-build-v bomb-build-ok")
-	sh(`mkdir -p /deployments/bomb/ctx /deployments/bomb/ok; cd /deployments/bomb; rm -f .preview-build.img; truncate -s 2000M .preview-build.img; mkfs.ext4 -q -F .preview-build.img
-printf 'FROM evil.test/bomb:1\nLABEL a=b\n' > ctx/Dockerfile; printf 'FROM evil.test/small:1\nLABEL a=b\n' > ok/Dockerfile`)
-	run := func(version, dir string) (string, error) {
+	defer e.Run(context.Background(), "ip netns pids bomb | xargs -r kill; ip netns del bomb")
+	newDisk := func() {
+		t.Helper()
+		sh(`mkdir -p /deployments/bomb; cd /deployments/bomb; rm -f .preview-build.img; truncate -s 2000M .preview-build.img; mkfs.ext4 -q -F .preview-build.img`)
+	}
+	run := func(version, dockerfile string) (string, bool) {
+		t.Helper()
+		if err := e.Upload(ctx, strings.NewReader(dockerfile), "/deployments/bomb/ctx/Dockerfile", "644"); err != nil {
+			t.Fatal(err)
+		}
+		// The fixture's CA replaces the real ones, so only its own images use it.
+		var ex ssh.Executor = e
+		if strings.Contains(dockerfile, "evil.test") {
+			ex = registryExecutor{e}
+		}
 		var log bytes.Buffer
-		_, err := build.NewBuilder(registryExecutor{e}, &log).BuildUntrusted(ctx, build.BuildConfig{App: "bomb", Version: version, Mode: build.ModeDockerfile, BuildDir: "/deployments/bomb/" + dir})
-		return log.String(), err
+		tag, err := build.NewBuilder(ex, &log).BuildUntrusted(ctx, build.BuildConfig{App: "bomb", Version: version, Mode: build.ModeDockerfile, BuildDir: "/deployments/bomb/ctx"})
+		_, missing := e.Run(ctx, "docker image inspect "+tag)
+		e.Run(ctx, "docker rmi -f "+tag)
+		if (err == nil) != (missing == nil) {
+			t.Errorf("%s: the build returned %v but the image is there: %v", version, err, missing == nil)
+		}
+		return log.String(), err == nil
 	}
-	// Control: the same registry serves an ordinary sparse file.
-	if log, err := run("ok", "ok"); err != nil {
-		t.Fatalf("control: a small image from this registry: %v\n%s", err, log)
+
+	// Control: the same registry, the same kind of layer, ONBUILD and all.
+	newDisk()
+	if log, loaded := run("control", "FROM evil.test/small:1\nLABEL a=b\nONBUILD COPY missing /\n"); !loaded {
+		t.Fatalf("control: a small image was refused\n%s", log)
 	}
-	log, err := run("v", "ctx")
-	if err == nil || !strings.Contains(log, "no space left") {
-		t.Errorf("got %v, want no space left\n%s", err, log)
+	// On the same disk, so BuildKit knows the layer this one claims to be.
+	if log, loaded := run("forged", "FROM evil.test/forged:1\nLABEL a=b\n"); loaded {
+		t.Errorf("an image whose layer is not what its config says was loaded\n%s", log)
+	} else if !strings.Contains(log, "could not be unpacked") {
+		t.Errorf("the forged layer was refused by something else\n%s", log)
 	}
-	if _, err := e.Run(ctx, "docker image inspect bomb-build-v"); err == nil {
-		t.Error("the image was loaded")
+	for what, dockerfile := range map[string]string{
+		"a 10 GB hole in a base image": "FROM evil.test/bomb:1\nLABEL a=b\n",
+		"one layer used 20 times": "FROM alpine:3.24 AS a\nRUN dd if=/dev/zero of=/big bs=1M count=150\nFROM scratch\n" +
+			strings.Repeat("COPY --link --from=a /big /big\n", 20),
+	} {
+		newDisk()
+		if log, loaded := run("bomb", dockerfile); loaded || !strings.Contains(log, "no space left") || !strings.Contains(log, "could not be unpacked") {
+			t.Errorf("%s: loaded=%v, want it refused while unpacking with no space left\n%s", what, loaded, log)
+		}
 	}
 }
 
@@ -70,10 +97,10 @@ def layer(size):
     i.pax_headers = {'GNU.sparse.major': '1', 'GNU.sparse.minor': '0', 'GNU.sparse.name': 'x', 'GNU.sparse.realsize': str(size)}
     t.addfile(i, io.BytesIO(body)); t.close(); return out.getvalue()
 files = {}
-for name, size in (('bomb', 10 << 30), ('small', 1 << 20)):
-    l = layer(size)
+small = layer(1 << 20)
+for name, l, claim in (('bomb', layer(10 << 30), None), ('small', small, None), ('forged', layer(11 << 30), small)):
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}[platform.machine()]
-    c = json.dumps({'architecture': arch, 'os': 'linux', 'config': {}, 'rootfs': {'type': 'layers', 'diff_ids': [digest(l)]}}).encode()
+    c = json.dumps({'architecture': arch, 'os': 'linux', 'config': {}, 'rootfs': {'type': 'layers', 'diff_ids': [digest(claim or l)]}}).encode()
     mt = 'application/vnd.docker.distribution.manifest.v2+json'
     m = json.dumps({'schemaVersion': 2, 'mediaType': mt, 'config': {'mediaType': 'application/vnd.docker.container.image.v1+json', 'size': len(c), 'digest': digest(c)},
                     'layers': [{'mediaType': 'application/vnd.docker.image.rootfs.diff.tar', 'size': len(l), 'digest': digest(l)}]}).encode()
