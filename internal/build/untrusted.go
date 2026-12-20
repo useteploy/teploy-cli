@@ -34,17 +34,25 @@ import (
 //
 // The container lives for one build, and one build runs at a time on a
 // server: build steps of two builds would otherwise meet on the builder's
-// loopback or its bridge. Only the cache outlives it, in a volume per app.
+// loopback or its bridge. Only the cache outlives it, in a disk file per app.
+//
+// That file is also the build's disk limit. Everything BuildKit writes for a
+// branch (layers, cache mounts, the finished image) goes into a filesystem of
+// fixed size inside it, so a build that fills its disk fails there and not on
+// the server's. The image is exported with its layers uncompressed, because
+// `docker load` unpacks them on the server itself: what it will write is then
+// known, and capped, before it starts.
 
 const (
 	// untrustedBuilderPrefix + app names the builder container.
 	untrustedBuilderPrefix = "teploy-preview-builder-"
-	// untrustedCachePrefix + app names the app's cache volume.
-	untrustedCachePrefix = "teploy-preview-cache-"
 	// Pinned by digest: this container is privileged on the server.
 	untrustedBuilderImage = "moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
-	// Reserved, minimum free and maximum size of one app's cache, in MB.
-	untrustedCacheLimits = "0,12000,10000"
+	// The build disk of one app, in MB: at most this, less on a server with
+	// little room, and no build at all below the minimum.
+	untrustedDiskMax, untrustedDiskMin = "20000", "4000"
+	// What a build must leave free on the server's own disk, in MB.
+	untrustedDiskReserve = "3000"
 	// A cache unused for this many days is removed by the next build.
 	untrustedCacheDays = "7"
 	// How long a build waits for its turn, and may run, in seconds. A client
@@ -129,7 +137,7 @@ func untrustedScript(tag string, cfg BuildConfig) string {
 	client := "buildctl build --progress plain --frontend dockerfile.v0" +
 		" --local context=" + q(contextDir) + " --local dockerfile=" + q(path.Dir(dockerfile)) +
 		" --opt filename=" + q(path.Base(dockerfile)) + " --opt image-resolve-mode=pull" +
-		" --output type=docker,name=" + q(tag) + ",dest=/image.tar"
+		" --output type=docker,name=" + q(tag) + ",compression=uncompressed,force-compression=true,dest=/var/lib/buildkit/image.tar"
 	if cfg.Platform != "" {
 		client += " --opt platform=" + q(cfg.Platform)
 	}
@@ -139,11 +147,15 @@ func untrustedScript(tag string, cfg BuildConfig) string {
 	}
 	return `set -eu
 builder=` + q(untrustedBuilderPrefix+cfg.App) + `
-cache=` + q(untrustedCachePrefix+cfg.App) + `
 used=` + q("/deployments/"+cfg.App+"/.preview-build") + `
+disk="$used.img"
 exec 9</deployments
 flock -w ` + untrustedWait + ` 9 || { echo "another untrusted build is still running on this server" >&2; exit 1; }
-stop() { docker stop -t 10 "$builder" >/dev/null 2>&1 || true; docker rm -f "$builder" >/dev/null 2>&1 || true; }
+load=
+stop() {
+  [ -z "$load" ] || kill "$load" 2>/dev/null || true
+  docker stop -t 10 "$builder" >/dev/null 2>&1 || true; docker rm -f "$builder" >/dev/null 2>&1 || true
+}
 trap stop EXIT
 trap 'exit 1' HUP INT TERM PIPE
 # Left by a build that was killed: the lock says none is running. The name
@@ -151,13 +163,35 @@ trap 'exit 1' HUP INT TERM PIPE
 # a branch writes those.
 for c in $(docker ps -aq --filter 'name=^/` + untrustedBuilderPrefix + `' --filter label=teploy.role=preview-builder); do docker rm -f "$c" >/dev/null; done
 mkdir -p "${used%/*}"; touch "$used"
-for v in $(docker volume ls -q --filter label=teploy.role=preview-build-cache); do
-  mark="/deployments/${v#` + untrustedCachePrefix + `}/.preview-build"
-  [ -n "$(find "$mark" -mtime -` + untrustedCacheDays + ` 2>/dev/null)" ] || docker volume rm "$v" >/dev/null 2>&1 || true
+for f in /deployments/*/.preview-build.img; do
+  [ -f "$f" ] || continue
+  [ -n "$(find "${f%.img}" -mtime -` + untrustedCacheDays + ` 2>/dev/null)" ] || rm -f "$f"
 done
+# Free MB where the disk files, docker and its image store live: the least.
+root=$(docker info -f '{{.DockerRootDir}}')
+free() {
+  for d in /deployments "$root" /var/lib/containerd; do
+    [ ! -d "$d" ] || df -Pm "$d" | awk 'NR==2{print $4}'
+  done | sort -n | head -1
+}
+PATH="$PATH:/usr/sbin:/sbin"
+command -v mkfs.ext4 >/dev/null || { echo "an untrusted build needs mkfs.ext4 (e2fsprogs) on the server for its disk limit, so nothing was built" >&2; exit 1; }
+# The file is sparse: the server must have room for all it may still grow to.
+fits() { [ $(( $(stat -c %s "$disk") / 1048576 - $(du -m "$disk" | cut -f1) + ` + untrustedDiskReserve + ` )) -le "$(free)" ]; }
+size=0
 start() {
-  docker volume create --label teploy.role=preview-build-cache "$cache" >/dev/null || return 1
-  docker run -d --name "$builder" --privileged --restart no --network ` + previewnet.Build.Name + dns + ` --label teploy.role=preview-builder --log-opt max-size=10m -v "$cache":/var/lib/buildkit --mount type=bind,src=` + q(cfg.BuildDir) + `,dst=/src,readonly ` + untrustedBuilderImage + ` --oci-worker-gc --oci-worker-gc-keepstorage ` + untrustedCacheLimits + ` >/dev/null || return 1
+  if [ ! -f "$disk" ] || ! fits; then
+    rm -f "$disk"
+    size=$(( ($(free) - ` + untrustedDiskReserve + `) / 2 ))
+    [ "$size" -le ` + untrustedDiskMax + ` ] || size=` + untrustedDiskMax + `
+    [ "$size" -ge ` + untrustedDiskMin + ` ] || { echo "not enough free disk on the server for an untrusted build: it needs $((2 * ` + untrustedDiskMin + ` + ` + untrustedDiskReserve + `)) MB" >&2; return 1; }
+    (umask 077; truncate -s "${size}M" "$disk") && mkfs.ext4 -q -F -m 0 "$disk" || return 1
+  fi
+  size=$(( $(stat -c %s "$disk") / 1048576 ))
+  # The disk is mounted inside the container only, so it goes when that does.
+  # /dev there may lack the node of the next free loop device.
+  docker run -d --name "$builder" --privileged --restart no --network ` + previewnet.Build.Name + dns + ` --label teploy.role=preview-builder --log-opt max-size=10m --tmpfs /var/lib/buildkit --mount type=bind,src="$disk",dst=/disk.img --mount type=bind,src=` + q(cfg.BuildDir) + `,dst=/src,readonly --entrypoint sh ` + untrustedBuilderImage + ` -euc 'l=$(losetup -f); [ -b "$l" ] || mknod "$l" b 7 "${l#/dev/loop}"
+mount -t ext4 -o loop /disk.img /var/lib/buildkit; rm -f /var/lib/buildkit/image.tar; exec buildkitd-entrypoint "$@"' sh --oci-worker-gc --oci-worker-gc-keepstorage "0,$((size * 6 / 10)),$((size * 4 / 10))" >/dev/null || return 1
   for _ in $(seq 30); do
     docker exec "$builder" buildctl debug workers >/dev/null 2>&1 && return 0
     [ "$(docker inspect -f '{{.State.Running}}' "$builder")" = true ] || break
@@ -168,9 +202,25 @@ start() {
 }
 # A second try starts from nothing: a cache cut off mid-write must not keep
 # the builder down for good.
-start || { stop; docker volume rm -f "$cache" >/dev/null 2>&1 || true; start; } || { echo "the isolated builder did not start, so nothing was built" >&2; exit 1; }
-timeout ` + untrustedLimit + ` docker exec "$builder" ` + client + `
-docker exec "$builder" cat /image.tar | docker load >/dev/null
+start || { stop; rm -f "$disk"; start; } || { echo "the isolated builder did not start, so nothing was built" >&2; exit 1; }
+timeout ` + untrustedLimit + ` docker exec "$builder" ` + client + ` || {
+  code=$?
+  [ "$(docker exec "$builder" df -Pm /var/lib/buildkit 2>/dev/null | awk 'NR==2{print $4}')" -ge 100 ] 2>/dev/null || echo "the build's disk limit on this server is $size MB" >&2
+  exit $code
+}
+# Loading stores the layers and unpacks them. A crafted base image can unpack
+# to more than its size, so the load is also stopped when the disk runs low.
+tar=$(docker exec "$builder" stat -c %s /var/lib/buildkit/image.tar)
+low="the image does not fit on the server's disk, so it was not loaded"
+[ $(( tar / 1048576 * 2 + ` + untrustedDiskReserve + ` )) -le "$(free)" ] || { echo "$low" >&2; exit 1; }
+docker exec "$builder" cat /var/lib/buildkit/image.tar | docker load >/dev/null &
+load=$!
+while kill -0 "$load" 2>/dev/null; do
+  [ "$(free)" -ge $(( ` + untrustedDiskReserve + ` / 2 )) ] || { echo "$low" >&2; exit 1; }
+  sleep 1
+done
+wait "$load"
+load=
 docker image inspect ` + q(tag) + ` >/dev/null
 `
 }

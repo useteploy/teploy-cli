@@ -756,7 +756,9 @@ To build a branch nobody has reviewed, use `teploy build --untrusted`: its
 build steps run in an isolated builder on the server, with the same limits.
 It needs a Dockerfile whose base images are public: the builder has none of the
 server's registry logins. One such build runs at a time per server. Each app
-has its own build cache, which all branches of that app share.
+has its own build cache, which all branches of that app share. A build and its
+cache get at most 20 GB of disk, in `/deployments/<app>/.preview-build.img`
+(needs `mkfs.ext4` and 11 GB free on the server).
 
 Tailnet-only previews skip the domain and the certificate: the hostname sits
 under the target's Tailscale IP via sslip.io, Caddy serves it on plain HTTP,
