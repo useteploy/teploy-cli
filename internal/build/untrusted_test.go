@@ -105,7 +105,7 @@ func TestUntrustedScript(t *testing.T) {
 		// The disk limit: nothing is written outside the app's disk file, and
 		// the layers are exported at the size the server will unpack.
 		`src="$disk",dst=/disk.img`, "mount -t ext4 -o loop /disk.img /var/lib/buildkit",
-		"compression=uncompressed,force-compression=true,dest=/var/lib/buildkit/image.tar",
+		"compression=uncompressed,force-compression=true,dest=/var/lib/buildkit/image.tar --output type=tar,dest=/dev/null",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in:\n%s", want, s)

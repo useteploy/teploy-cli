@@ -39,9 +39,11 @@ import (
 // That file is also the build's disk limit. Everything BuildKit writes for a
 // branch (layers, cache mounts, the finished image) goes into a filesystem of
 // fixed size inside it, so a build that fills its disk fails there and not on
-// the server's. The image is exported with its layers uncompressed, because
-// `docker load` unpacks them on the server itself: what it will write is then
-// known, and capped, before it starts.
+// the server's. `docker load` then writes the image to the server's own disk,
+// layers and unpacked files, so the build has to hold both first: the layers
+// are exported uncompressed, and a second output makes BuildKit unpack every
+// layer, which it otherwise skips for a base image no step runs in. A few KB
+// can unpack to any size. What fits in the file is what the load may write.
 
 const (
 	// untrustedBuilderPrefix + app names the builder container.
@@ -137,7 +139,8 @@ func untrustedScript(tag string, cfg BuildConfig) string {
 	client := "buildctl build --progress plain --frontend dockerfile.v0" +
 		" --local context=" + q(contextDir) + " --local dockerfile=" + q(path.Dir(dockerfile)) +
 		" --opt filename=" + q(path.Base(dockerfile)) + " --opt image-resolve-mode=pull" +
-		" --output type=docker,name=" + q(tag) + ",compression=uncompressed,force-compression=true,dest=/var/lib/buildkit/image.tar"
+		" --output type=docker,name=" + q(tag) + ",compression=uncompressed,force-compression=true,dest=/var/lib/buildkit/image.tar" +
+		" --output type=tar,dest=/dev/null"
 	if cfg.Platform != "" {
 		client += " --opt platform=" + q(cfg.Platform)
 	}
@@ -165,26 +168,30 @@ for c in $(docker ps -aq --filter 'name=^/` + untrustedBuilderPrefix + `' --filt
 mkdir -p "${used%/*}"; touch "$used"
 for f in /deployments/*/.preview-build.img; do
   [ -f "$f" ] || continue
-  [ -n "$(find "${f%.img}" -mtime -` + untrustedCacheDays + ` 2>/dev/null)" ] || rm -f "$f"
+  [ -n "$(find "${f%.img}" -mtime -` + untrustedCacheDays + ` 2>/dev/null)" ] || rm -f "$f" 2>/dev/null || true
 done
 # Free MB where the disk files, docker and its image store live: the least.
+# A directory this user cannot enter is measured at the nearest one it can.
 root=$(docker info -f '{{.DockerRootDir}}')
 free() {
   for d in /deployments "$root" /var/lib/containerd; do
-    [ ! -d "$d" ] || df -Pm "$d" | awk 'NR==2{print $4}'
+    while ! df -Pm "$d" >/dev/null 2>&1; do d=${d%/*}; d=${d:-/}; done
+    df -Pm "$d" | awk 'NR==2{print $4}'
   done | sort -n | head -1
 }
 PATH="$PATH:/usr/sbin:/sbin"
 command -v mkfs.ext4 >/dev/null || { echo "an untrusted build needs mkfs.ext4 (e2fsprogs) on the server for its disk limit, so nothing was built" >&2; exit 1; }
-# The file is sparse: the server must have room for all it may still grow to.
-fits() { [ $(( $(stat -c %s "$disk") / 1048576 - $(du -m "$disk" | cut -f1) + ` + untrustedDiskReserve + ` )) -le "$(free)" ]; }
+# The file is sparse: the server must have room for all it may still grow to,
+# and as much again for the load. A new file takes less than that allows, so
+# that the next few images do not make it too big and cost the app its cache.
+fits() { [ $(( $(stat -c %s "$disk") / 1048576 * 2 - $(du -m "$disk" | cut -f1) + ` + untrustedDiskReserve + ` )) -le "$(free)" ]; }
 size=0
 start() {
   if [ ! -f "$disk" ] || ! fits; then
     rm -f "$disk"
-    size=$(( ($(free) - ` + untrustedDiskReserve + `) / 2 ))
+    size=$(( ($(free) - ` + untrustedDiskReserve + `) * 2 / 5 ))
     [ "$size" -le ` + untrustedDiskMax + ` ] || size=` + untrustedDiskMax + `
-    [ "$size" -ge ` + untrustedDiskMin + ` ] || { echo "not enough free disk on the server for an untrusted build: it needs $((2 * ` + untrustedDiskMin + ` + ` + untrustedDiskReserve + `)) MB" >&2; return 1; }
+    [ "$size" -ge ` + untrustedDiskMin + ` ] || { echo "not enough free disk on the server for an untrusted build: it needs $((` + untrustedDiskMin + ` * 5 / 2 + ` + untrustedDiskReserve + `)) MB" >&2; return 1; }
     (umask 077; truncate -s "${size}M" "$disk") && mkfs.ext4 -q -F -m 0 "$disk" || return 1
   fi
   size=$(( $(stat -c %s "$disk") / 1048576 ))
@@ -205,14 +212,13 @@ mount -t ext4 -o loop /disk.img /var/lib/buildkit; rm -f /var/lib/buildkit/image
 start || { stop; rm -f "$disk"; start; } || { echo "the isolated builder did not start, so nothing was built" >&2; exit 1; }
 timeout ` + untrustedLimit + ` docker exec "$builder" ` + client + ` || {
   code=$?
-  [ "$(docker exec "$builder" df -Pm /var/lib/buildkit 2>/dev/null | awk 'NR==2{print $4}')" -ge 100 ] 2>/dev/null || echo "the build's disk limit on this server is $size MB" >&2
+  echo "the build failed (its disk limit on this server is $size MB)" >&2
   exit $code
 }
-# Loading stores the layers and unpacks them. A crafted base image can unpack
-# to more than its size, so the load is also stopped when the disk runs low.
-tar=$(docker exec "$builder" stat -c %s /var/lib/buildkit/image.tar)
-low="the image does not fit on the server's disk, so it was not loaded"
-[ $(( tar / 1048576 * 2 + ` + untrustedDiskReserve + ` )) -le "$(free)" ] || { echo "$low" >&2; exit 1; }
+# There was room for this when the build started. Something else on the server
+# may have used it since, so the load is stopped when the disk runs low.
+low="the server's disk is nearly full, so the image was not loaded"
+[ $(( size + ` + untrustedDiskReserve + ` / 2 )) -le "$(free)" ] || { echo "$low" >&2; exit 1; }
 docker exec "$builder" cat /var/lib/buildkit/image.tar | docker load >/dev/null &
 load=$!
 while kill -0 "$load" 2>/dev/null; do
