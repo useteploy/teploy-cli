@@ -52,6 +52,11 @@ func TestUntrustedImageBombsIntegration(t *testing.T) {
 		var log bytes.Buffer
 		tag, err := build.NewBuilder(ex, &log).BuildUntrusted(ctx, build.BuildConfig{App: "bomb", Version: version, Mode: build.ModeDockerfile, BuildDir: "/deployments/bomb/ctx"})
 		_, missing := e.Run(ctx, "docker image inspect "+tag)
+		if version == "plain" && err == nil {
+			if out := sh("docker run --rm " + tag + "; docker inspect -f '{{json .Config.OnBuild}} {{.Config.Labels.l}}' " + tag); !strings.HasPrefix(out, "nobody hi b /tmp") || !strings.HasSuffix(out, " v") {
+				t.Errorf("the loaded image is not the one that was built: %q", out)
+			}
+		}
 		e.Run(ctx, "docker rmi -f "+tag)
 		if (err == nil) != (missing == nil) {
 			t.Errorf("%s: the build returned %v but the image is there: %v", version, err, missing == nil)
@@ -63,6 +68,10 @@ func TestUntrustedImageBombsIntegration(t *testing.T) {
 	newDisk()
 	if log, loaded := run("control", "FROM evil.test/small:1\nLABEL a=b\nONBUILD COPY missing /\n"); !loaded {
 		t.Fatalf("control: a small image was refused\n%s", log)
+	}
+	// And an ordinary image arrives whole, settings included.
+	if log, loaded := run("plain", "FROM alpine:3.24\nRUN echo hi > /f\nCOPY Dockerfile /d\nRUN rm /d\nENV A=b\nLABEL l=v\nWORKDIR /tmp\nUSER nobody\nENTRYPOINT [\"sh\", \"-c\"]\nCMD [\"! test -e /d && echo $(whoami) $(cat /f) $A $PWD\"]\n"); !loaded {
+		t.Errorf("an ordinary image was refused\n%s", log)
 	}
 	// On the same disk, so BuildKit knows the layer this one claims to be.
 	if log, loaded := run("forged", "FROM evil.test/forged:1\nLABEL a=b\n"); loaded {

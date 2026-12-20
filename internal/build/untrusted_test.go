@@ -106,6 +106,7 @@ func TestUntrustedScript(t *testing.T) {
 		// the image is unpacked there before the server's docker gets it.
 		`src="$disk",dst=/disk.img`, "mount -t ext4 -o loop /disk.img /var/lib/buildkit",
 		"tar=false,dest=/var/lib/buildkit/image ", `--opt "context:image=oci-layout://image@$digest" --opt platform='linux/amd64'`,
+		`docker exec "$builder" cat /var/lib/buildkit/copy/image.tar | docker load`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in:\n%s", want, s)

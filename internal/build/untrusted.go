@@ -40,11 +40,14 @@ import (
 // branch (layers, cache mounts, the finished image) goes into a filesystem of
 // fixed size inside it, so a build that fills its disk fails there and not on
 // the server's. `docker load` then writes the image to the server's own disk,
-// layers and unpacked files, and a few KB can unpack to any size. So the image
-// is unpacked inside the file first, by a second BuildKit that has never seen
-// any of it. The one that built it is no judge: it does not unpack a base
-// image no step runs in, stores a layer that is used twice once, and takes a
-// registry's word for what a layer it has already seen contains.
+// layers and unpacked files, and a few KB can unpack to any size. So a second
+// BuildKit that has never seen any of the image unpacks all of it inside the
+// file first, and writes the copy that is loaded. The one that built it is no
+// judge: it does not unpack a base image no step runs in, stores a layer that
+// is used twice once, and takes a registry's word for what a layer it has
+// already seen contains. Nor is its output what docker should read: the branch
+// picks its frontend and its layers' formats, and docker may read those
+// differently. The copy has gzip layers only, all written or unpacked here.
 
 const (
 	// untrustedBuilderPrefix + app names the builder container.
@@ -200,7 +203,7 @@ start() {
   # The disk is mounted inside the container only, so it goes when that does.
   # /dev there may lack the node of the next free loop device.
   docker run -d --name "$builder" --privileged --restart no --network ` + previewnet.Build.Name + dns + ` --label teploy.role=preview-builder --log-opt max-size=10m --tmpfs /var/lib/buildkit --mount type=bind,src="$disk",dst=/disk.img --mount type=bind,src=` + q(cfg.BuildDir) + `,dst=/src,readonly --entrypoint sh ` + untrustedBuilderImage + ` -euc 'l=$(losetup -f); [ -b "$l" ] || mknod "$l" b 7 "${l#/dev/loop}"
-mount -t ext4 -o loop /disk.img /var/lib/buildkit; rm -rf /var/lib/buildkit/image /var/lib/buildkit/check; exec buildkitd-entrypoint "$@"' sh --oci-worker-gc --oci-worker-gc-keepstorage "0,$((size * 6 / 10)),$((size * 4 / 10))" >/dev/null || return 1
+mount -t ext4 -o loop /disk.img /var/lib/buildkit; rm -rf /var/lib/buildkit/image /var/lib/buildkit/copy; exec buildkitd-entrypoint "$@"' sh --oci-worker-gc --oci-worker-gc-keepstorage "0,$((size * 6 / 10)),$((size * 4 / 10))" >/dev/null || return 1
   for _ in $(seq 30); do
     docker exec "$builder" buildctl debug workers >/dev/null 2>&1 && return 0
     [ "$(docker inspect -f '{{.State.Running}}' "$builder")" = true ] || break
@@ -214,26 +217,26 @@ mount -t ext4 -o loop /disk.img /var/lib/buildkit; rm -rf /var/lib/buildkit/imag
 start || { stop; rm -f "$disk"; start; } || { echo "the isolated builder did not start, so nothing was built" >&2; exit 1; }
 failed() {
   code=$?
+  [ "$code" != 124 ] || set -- "$1: it took more than ` + untrustedLimit + ` seconds"
   echo "$1 (the disk limit of a build on this server is $size MB)" >&2
   exit $code
 }
 until=$(( $(date +%s) + ` + untrustedLimit + ` ))
 timeout ` + untrustedLimit + ` docker exec "$builder" ` + client + ` || failed "the build failed"
-# Copying nothing from the image is enough to have all of it unpacked, and
-# unlike FROM it does not run the image's ONBUILD steps.
+# The tar output is thrown away: writing it is what has every layer unpacked.
 digest=$(docker exec "$builder" sed -n 's/.*"digest":"\(sha256:[0-9a-f]\{64\}\)".*/\1/p' /var/lib/buildkit/image/index.json)
 left=$(( until - $(date +%s) ))
-timeout "$(( left > 1 ? left : 1 ))" docker exec "$builder" sh -euc 'c=/var/lib/buildkit/check; s=unix:///run/check.sock; mkdir -p $c/src
-printf "FROM scratch\nCOPY --from=image /.teploy-none-* /\n" > $c/src/Dockerfile
-buildkitd --root $c/root --addr $s --oci-worker-gc=false >/run/check.log 2>&1 & d=$!
+timeout "$(( left > 1 ? left : 1 ))" docker exec "$builder" sh -euc 'c=/var/lib/buildkit/copy; s=unix:///run/copy.sock; mkdir -p $c/src
+echo "FROM image" > $c/src/Dockerfile
+buildkitd --root $c/root --addr $s --oci-worker-gc=false >/run/copy.log 2>&1 & d=$!
 for _ in $(seq 30); do buildctl --addr $s debug workers >/dev/null 2>&1 && break; sleep 1; done
-buildctl --addr $s build --progress plain --frontend dockerfile.v0 --local context=$c/src --local dockerfile=$c/src --oci-layout image=/var/lib/buildkit/image --output type=tar,dest=/dev/null "$@"
-kill $d; wait $d || true; rm -rf $c' sh --opt "context:image=oci-layout://image@$digest"` + check + ` || failed "the image could not be unpacked within the limit, so it was not loaded"
+buildctl --addr $s build --progress plain --frontend dockerfile.v0 --local context=$c/src --local dockerfile=$c/src --oci-layout image=/var/lib/buildkit/image --opt build-arg:BUILDKIT_DISABLE_ONBUILD=1 --output type=tar,dest=/dev/null "$@"
+kill $d; wait $d || true' sh --opt "context:image=oci-layout://image@$digest"` + check + ` --output type=docker,name=` + q(tag) + `,compression=gzip,force-compression=true,dest=/var/lib/buildkit/copy/image.tar || failed "the image could not be unpacked within the limit, so it was not loaded"
 # There was room for this when the build started. Something else on the server
 # may have used it since, so the load is stopped when the disk runs low.
 low="the server's disk is nearly full, so the image was not loaded"
 [ $(( size + ` + untrustedDiskReserve + ` / 2 )) -le "$(free)" ] || { echo "$low" >&2; exit 1; }
-docker exec "$builder" sh -c 'cd /var/lib/buildkit/image && exec tar -cf - *' | docker load >/dev/null &
+docker exec "$builder" cat /var/lib/buildkit/copy/image.tar | docker load >/dev/null &
 load=$!
 while kill -0 "$load" 2>/dev/null; do
   [ "$(free)" -ge $(( ` + untrustedDiskReserve + ` / 2 )) ] || { echo "$low" >&2; exit 1; }

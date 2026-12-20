@@ -57,8 +57,8 @@ Still open:
   15 gives up with the reason. So a slow branch can delay other apps' previews.
 - Fixed 2026-12-20: a build step could fill the server's disk. A build and its
   cache now live in one fixed-size disk file per app (20 GB at most), where
-  the image is also unpacked, by a second BuildKit that has never seen any of
-  it, before `docker load` gets it: a few KB can otherwise unpack to any size
+  a second BuildKit that has never seen any of the image also unpacks it and
+  writes the copy that `docker load` gets: a few KB can otherwise unpack to any size
   (a sparse base layer, a layer used many times, a layer that claims to be
   another; all pinned by `TestUntrustedImageBombsIntegration`). What a running preview writes
   to its own container is still not limited.
