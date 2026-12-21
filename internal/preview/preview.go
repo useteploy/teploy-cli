@@ -625,6 +625,13 @@ func (m *Manager) deployLocked(ctx context.Context, cfg DeployConfig) error {
 		Env:      cfg.Env,
 		Volumes:  cfg.Volumes,
 	}
+	upstream, err := previewUpstream(containerName)
+	if err != nil {
+		return abortCandidate(err, "naming preview container %s on the network", containerName)
+	}
+	if upstream != containerName {
+		run.Aliases = []string{upstream}
+	}
 	if confined {
 		// No restart policy: the rules do not survive a reboot, so neither
 		// may the preview. No NET_RAW: forged packets could pass for Caddy's.
@@ -659,7 +666,7 @@ func (m *Manager) deployLocked(ctx context.Context, cfg DeployConfig) error {
 	// container moves. Preview subdomains use Caddy automatic HTTPS (no
 	// custom cert) unless the preview is HTTP-only; an allowlist becomes
 	// the route's firewall.
-	if err := m.caddy.SetRoute(ctx, routeApp, domain, containerName, internalPort,
+	if err := m.caddy.SetRoute(ctx, routeApp, domain, upstream, internalPort,
 		caddy.TLS{HTTPOnly: exp.httpOnly}, "", nil, caddy.Firewall{AllowIPs: exp.allowIPs}, caddy.Access{}); err != nil {
 		return abortCandidate(err, "setting preview route — the previous preview is still serving")
 	}
@@ -1157,4 +1164,25 @@ func (m *Manager) ProveServing(ctx context.Context, app string, authority State)
 		return errors.Join(fmt.Errorf("preview serving route unproven"), err)
 	}
 	return nil
+}
+
+// maxDNSLabel is the longest name docker's DNS will answer for: one label.
+const maxDNSLabel = 63
+
+// previewUpstream is the name Caddy dials for a preview container. The
+// container name itself when it fits in one DNS label; otherwise a random
+// short alias, because a longer name never resolves and the route would
+// 502 (an app name over about 12 characters is enough). Random, not
+// derived from the name: a same-version update runs the candidate beside a
+// predecessor that was renamed aside but keeps its aliases, and a shared
+// alias would round-robin between the two.
+func previewUpstream(containerName string) (string, error) {
+	if len(containerName) <= maxDNSLabel {
+		return containerName, nil
+	}
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "teploy-pv-" + hex.EncodeToString(b), nil
 }

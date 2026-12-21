@@ -4,6 +4,13 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+
+- A preview of an app whose name is longer than about 12 characters answered
+  every request with 502. Its container name was longer than one DNS label
+  (63 characters), so Caddy could not look it up. Such a preview now also
+  gets a short random network alias, and its route dials that.
+
 ## [0.1.64] - 2026-12-20
 
 ### Security
