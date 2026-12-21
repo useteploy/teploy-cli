@@ -84,6 +84,10 @@ type RunConfig struct {
 	NoRestart bool
 	DNS       []string // docker run --dns, in order
 	CapDrop   []string // docker run --cap-drop, in order
+	// Aliases are extra network aliases, after the process alias. A DNS label
+	// holds at most 63 bytes, so a caller whose container name is longer gives
+	// Caddy a short alias to dial instead.
+	Aliases []string
 }
 
 // publishBinding renders a docker -p binding "[ip:]host:container" with
@@ -219,6 +223,9 @@ func (c *Client) run(ctx context.Context, cfg RunConfig, guardPrefix string) (st
 		args = append(args, "--network-alias", q(cfg.App))
 	} else {
 		args = append(args, "--network-alias", q(cfg.App+"-"+cfg.Process))
+	}
+	for _, a := range cfg.Aliases {
+		args = append(args, "--network-alias", q(a))
 	}
 
 	// Labels for filtering containers by app, process, and version. The
