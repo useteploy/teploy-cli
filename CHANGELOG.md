@@ -4,12 +4,18 @@ All notable changes to teploy are documented here. Format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.1.65] - 2026-12-20
+
 ### Fixed
 
 - A preview of an app whose name is longer than about 12 characters answered
   every request with 502. Its container name was longer than one DNS label
   (63 characters), so Caddy could not look it up. Such a preview now also
   gets a short random network alias, and its route dials that.
+- A tailnet-only route (a preview's allowlist) answers 403 to every tailnet
+  client when Tailscale on the server rewrites forwarded traffic, which it does
+  by default. Not a teploy change: on a server that shares no subnet routes,
+  run `tailscale set --snat-subnet-routes=false`.
 
 ## [0.1.64] - 2026-12-20
 
